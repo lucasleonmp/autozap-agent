@@ -27,6 +27,10 @@ from .response_guard import agent_instructs_silence_for_media, should_suppress_a
 
 
 logger = logging.getLogger(__name__)
+# The Edge retry joins the same in-flight turn: two 9 s waits plus backoff.
+# Reserve the end of that window for the fallback and memory persistence.
+EXECUTOR_DEADLINE_SECONDS = 14.0
+FALLBACK_DEADLINE_SECONDS = 16.5
 WRITE_TOOLS = {
     "schedule_appointment", "cancel_reschedule", "send_quote", "manage_quote_status",
     "request_price_change", "send_payment_link", "create_followup_task",
@@ -35,11 +39,19 @@ WRITE_TOOLS = {
 }
 
 
+class ModelDeadlineExceeded(RuntimeError):
+    """A geração excedeu seu prazo antes de o executor concluir o turno."""
+
+
 class DeadlineGemini(ChatGoogleGenerativeAI):
     async def _agenerate(self, *args, **kwargs):
         # The Google RPC can retry internally. Bound generation plus that backoff.
-        async with asyncio.timeout(self.timeout):
-            return await super()._agenerate(*args, **kwargs)
+        try:
+            async with asyncio.timeout(self.timeout):
+                return await super()._agenerate(*args, **kwargs)
+        except TimeoutError as exc:
+            # AgentExecutor consumes TimeoutError as its own early stop.
+            raise ModelDeadlineExceeded("Gemini generation deadline exceeded") from exc
 
 
 class ToolExecutionTracker(BaseCallbackHandler):
@@ -90,15 +102,15 @@ class AutozapAgent:
         if resolved_key.startswith("sk-"):
             raise ValueError("AI_API_KEY must be a Google credential")
 
-        # The Edge caller waits 9 s and retries. Allow one LangChain attempt per
-        # generation; 3.5 s leaves room for a second call and DB work on normal turns.
+        # Keep one LangChain attempt per generation. The per-call deadline also
+        # bounds any SDK backoff, and the turn deadline bounds multiple calls.
         self.llm = DeadlineGemini(
             model=resolved_model,
             google_api_key=resolved_key,
             temperature=0.3,
             max_output_tokens=800,
             convert_system_message_to_human=False,
-            timeout=3.5,
+            timeout=8.0,
             max_retries=1,
         )
 
@@ -108,7 +120,7 @@ class AutozapAgent:
             google_api_key=resolved_key,
             temperature=0.1,
             max_output_tokens=300,
-            timeout=2.5,
+            timeout=4.0,
             max_retries=1,
         )
 
@@ -147,6 +159,7 @@ class AutozapAgent:
         edge_knowledge_context: str | None,
         lead_name: str | None,
     ) -> dict:
+        turn_started = asyncio.get_running_loop().time()
         usage_callback = UsageCallback(self.supabase, workspace_id)
         llm_lite = self.llm_lite.with_config({"callbacks": [usage_callback]})
 
@@ -212,6 +225,9 @@ class AutozapAgent:
             max_iterations=5,
             handle_parsing_errors=True,
             return_intermediate_steps=True,
+            # The HTTP response is buffered. Plan via ainvoke so every
+            # generation goes through DeadlineGemini._agenerate.
+            stream_runnable=False,
         )
 
         # Preparar histórico de chat para LangChain
@@ -220,10 +236,11 @@ class AutozapAgent:
         # 6. EXECUTAR AGENTE
         tracker = ToolExecutionTracker()
         try:
-            result = await executor.ainvoke({
-                "input": message,
-                "chat_history": chat_history,
-            }, config={"callbacks": [usage_callback, tracker]})
+            async with asyncio.timeout_at(turn_started + EXECUTOR_DEADLINE_SECONDS):
+                result = await executor.ainvoke({
+                    "input": message,
+                    "chat_history": chat_history,
+                }, config={"callbacks": [usage_callback, tracker]})
 
             ai_response = result["output"]
             tools_used = [step[0].tool for step in result.get("intermediate_steps", [])]
@@ -233,9 +250,10 @@ class AutozapAgent:
             if tracker.may_have_written:
                 ai_response = "Recebi sua solicitação, mas não consegui verificar o resultado agora."
             else:
-                ai_response = await self._fallback_response(
-                    system_prompt, chat_history, message, usage_callback
-                )
+                async with asyncio.timeout_at(turn_started + FALLBACK_DEADLINE_SECONDS):
+                    ai_response = await self._fallback_response(
+                        system_prompt, chat_history, message, usage_callback
+                    )
 
         # 7. Converter markdown para WhatsApp
         final_response = self._convert_to_whatsapp(ai_response)

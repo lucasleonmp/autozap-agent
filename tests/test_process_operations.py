@@ -146,7 +146,7 @@ def test_agent_cache_uses_hashed_keys_and_evicts_least_recently_used(monkeypatch
     assert all(len(bytes.fromhex(key)) == 32 for key in main._agents)
 
 
-def test_postgrest_client_uses_short_http_timeouts(monkeypatch):
+def test_postgrest_client_applies_http_timeouts(monkeypatch):
     from agent.database import get_supabase
 
     monkeypatch.setenv("SUPABASE_URL", "https://example.test")
@@ -154,9 +154,9 @@ def test_postgrest_client_uses_short_http_timeouts(monkeypatch):
     get_supabase.cache_clear()
     try:
         client = get_supabase().postgrest
-        assert client.session.timeout.connect == 1.0
-        assert client.session.timeout.read == client.session.timeout.write == 1.5
-        assert client.session.timeout.pool == 1.0
+        assert client.session.timeout.connect == client.session.timeout.pool == 2.0
+        assert client.session.timeout.read == 5.0
+        assert client.session.timeout.write == 1.5
         assert not getattr(client, "retry_enabled", False)
     finally:
         get_supabase.cache_clear()
@@ -304,3 +304,49 @@ async def test_executor_failure_uses_neutral_reply_after_write_tool(
         agent._fallback_response.assert_not_awaited()
         assert "não consegui verificar o resultado" in result["response"]
     agent.memory_manager.save.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writes", [False, True])
+async def test_turn_deadlines_cancel_executor_and_bound_the_read_only_fallback(writes, monkeypatch):
+    db = FakeSupabase()
+    agent = graph.AutozapAgent("google-key", supabase=db)
+    executor_cancelled = asyncio.Event()
+    fallback_cancelled = asyncio.Event()
+
+    async def stall(cancelled):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    async def execute(_inputs, config):
+        if writes:
+            tracker = next(cb for cb in config["callbacks"] if isinstance(cb, graph.ToolExecutionTracker))
+            tracker.on_tool_start({"name": "schedule_appointment"}, "")
+        await stall(executor_cancelled)
+
+    async def fallback(*_args):
+        await stall(fallback_cancelled)
+
+    agent._fallback_response = AsyncMock(side_effect=fallback)
+    monkeypatch.setattr(graph, "EXECUTOR_DEADLINE_SECONDS", 0.1)
+    monkeypatch.setattr(graph, "FALLBACK_DEADLINE_SECONDS", 0.2)
+    monkeypatch.setattr(graph, "create_tools", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(graph, "create_tool_calling_agent", MagicMock())
+    monkeypatch.setattr(graph, "AgentExecutor", lambda **_kwargs: SimpleNamespace(ainvoke=execute))
+
+    turn = agent.process("lead", "workspace", "Olá", {}, edge_knowledge_context="KB")
+    if writes:
+        result = await asyncio.wait_for(turn, 1)
+        assert result["tools_used"] == ["schedule_appointment"]
+        assert "não consegui verificar o resultado" in result["response"]
+        agent._fallback_response.assert_not_called()
+    else:
+        async with asyncio.timeout(1) as test_deadline:
+            with pytest.raises(TimeoutError):
+                await turn
+        assert not test_deadline.expired()
+        agent._fallback_response.assert_awaited_once()
+        assert fallback_cancelled.is_set()
+    assert executor_cancelled.is_set()

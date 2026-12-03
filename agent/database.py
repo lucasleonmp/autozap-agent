@@ -11,7 +11,7 @@ from supabase import Client, ClientOptions, create_client
 @lru_cache(maxsize=1)
 def get_supabase() -> Client:
     options = ClientOptions(
-        postgrest_client_timeout=httpx.Timeout(1.5, connect=1.0, pool=1.0),
+        postgrest_client_timeout=httpx.Timeout(5.0, connect=2.0, pool=2.0, write=1.5),
     )
     # Older supported releases predate PostgREST client-side retries.
     if hasattr(options, "postgrest_client_retry"):

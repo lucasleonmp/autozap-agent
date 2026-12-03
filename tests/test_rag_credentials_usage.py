@@ -206,7 +206,7 @@ async def test_google_timeouts_reach_rpc_and_langchain_does_not_retry():
     from agent.graph import AutozapAgent
 
     agent = AutozapAgent("google-key", supabase=Supabase())
-    for llm, timeout in ((agent.llm, 3.5), (agent.llm_lite, 2.5)):
+    for llm, timeout in ((agent.llm, 8.0), (agent.llm_lite, 4.0)):
         assert llm.timeout == timeout
         assert llm.max_retries == 1
         rpc = AsyncMock(side_effect=ServiceUnavailable("unavailable"))
@@ -222,7 +222,7 @@ async def test_google_timeouts_reach_rpc_and_langchain_does_not_retry():
 async def test_generation_deadline_includes_google_client_backoff():
     from langchain_google_genai import ChatGoogleGenerativeAI
 
-    from agent.graph import AutozapAgent
+    from agent.graph import AutozapAgent, ModelDeadlineExceeded
 
     llm = AutozapAgent("google-key", supabase=Supabase()).llm
     llm.timeout = 0.02
@@ -236,9 +236,53 @@ async def test_generation_deadline_includes_google_client_backoff():
 
     with patch.object(ChatGoogleGenerativeAI, "async_client", new_callable=PropertyMock) as client:
         client.return_value = SimpleNamespace(generate_content=rpc)
-        with pytest.raises(TimeoutError):
+        with pytest.raises(ModelDeadlineExceeded):
             await asyncio.wait_for(llm.ainvoke("Olá"), 1)
     assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_tool_calling_executor_uses_the_per_generation_deadline(monkeypatch):
+    from langchain_core.tools import StructuredTool
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    import agent.graph as graph
+    from fake_supabase import FakeSupabase
+
+    agent = graph.AutozapAgent("google-key", supabase=FakeSupabase())
+    agent.llm.timeout = 0.02
+    agent._fallback_response = AsyncMock(return_value="Resposta direta")
+    cancelled = asyncio.Event()
+
+    async def slow_generation(**_kwargs):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    def check_availability(date: str) -> str:
+        """Consulta disponibilidade."""
+        return f"Disponível em {date}"
+
+    tool = StructuredTool.from_function(check_availability)
+    monkeypatch.setattr(graph, "create_tools", lambda *_args, **_kwargs: [tool])
+    rpc = AsyncMock(side_effect=slow_generation)
+    stream = AsyncMock(side_effect=AssertionError("O executor não deve abrir stream"))
+
+    with patch.object(ChatGoogleGenerativeAI, "async_client", new_callable=PropertyMock) as client:
+        client.return_value = SimpleNamespace(generate_content=rpc, stream_generate_content=stream)
+        result = await asyncio.wait_for(
+            agent.process("lead", "workspace", "Olá", {}, edge_knowledge_context="KB"),
+            1,
+        )
+
+    assert result["response"] == "Resposta direta"
+    assert cancelled.is_set()
+    rpc.assert_awaited_once()
+    assert rpc.call_args.kwargs["timeout"] == 0.02
+    assert rpc.call_args.kwargs["request"].tools
+    stream.assert_not_called()
+    agent._fallback_response.assert_awaited_once()
 
 
 @pytest.mark.asyncio
