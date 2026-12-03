@@ -10,9 +10,13 @@ Três camadas de memória:
 3. Perfil Semântico (longo prazo): Fatos persistentes sobre o lead
 """
 
+import logging
 from datetime import datetime, timezone
 from supabase import Client
 from langchain_core.messages import HumanMessage, AIMessage
+
+
+logger = logging.getLogger(__name__)
 
 
 class MemoryManager:
@@ -63,7 +67,7 @@ class MemoryManager:
             "active_agent_id": data.get("active_agent_id"),
         }
 
-    async def sync_missed_messages(self, lead_id: str, memory: dict) -> dict:
+    async def sync_missed_messages(self, lead_id: str, workspace_id: str, memory: dict) -> dict:
         """
         Sincroniza mensagens que aconteceram durante períodos de pausa/hands-on.
         Busca na tabela 'messages' tudo que ocorreu APÓS last_interaction do chat_memory.
@@ -78,6 +82,7 @@ class MemoryManager:
             result = (
                 self.supabase.table("messages")
                 .select("content, direction, created_at")
+                .eq("workspace_id", workspace_id)
                 .eq("lead_id", lead_id)
                 .gt("created_at", last_interaction)
                 .in_("direction", ["inbound", "outbound", "outbound_manual"])
@@ -105,8 +110,8 @@ class MemoryManager:
                 memory["history"] = history
                 print(f"[Memory] 🔄 Synced {len(missed_history)} missed messages for lead {lead_id[:8]}...")
 
-        except Exception as e:
-            print(f"[Memory] ⚠️ Error syncing missed messages: {e}")
+        except Exception as exc:
+            logger.warning("Falha ao sincronizar mensagens (%s)", type(exc).__name__)
 
         return memory
 
@@ -147,9 +152,12 @@ class MemoryManager:
         }
 
         if memory_id:
-            self.supabase.table("chat_memory").update(update_data).eq(
-                "id", memory_id
-            ).execute()
+            (
+                self.supabase.table("chat_memory").update(update_data)
+                .eq("id", memory_id)
+                .eq("workspace_id", workspace_id)
+                .execute()
+            )
         else:
             update_data["lead_id"] = lead_id
             update_data["workspace_id"] = workspace_id

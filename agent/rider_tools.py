@@ -12,11 +12,16 @@ fallback Haversine quando o passageiro compartilha localização.
 import math
 import os
 import re
+import logging
 from datetime import datetime, timezone, timedelta
 
 import httpx
 from langchain_core.tools import tool
 from supabase import Client
+
+from .entitlements import workspace_has_addon
+
+logger = logging.getLogger(__name__)
 
 RIDER_TOOL_NAMES = (
     "quote_ride",
@@ -34,22 +39,8 @@ _COORDS_RE = re.compile(r"(-?\d{1,3}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)")
 
 
 def workspace_has_rider(supabase: Client, workspace_id: str) -> bool:
-    """Entitlement do add-on Rider (trial libera para avaliação). Fail-open."""
-    try:
-        result = (
-            supabase.table("subscriptions")
-            .select("addon_rider, plan_type")
-            .eq("workspace_id", workspace_id)
-            .limit(1)
-            .execute()
-        )
-        if not result.data:
-            return True
-        sub = result.data[0]
-        return bool(sub.get("addon_rider")) or sub.get("plan_type") == "trial"
-    except Exception as e:
-        print(f"[rider_tools] entitlement check failed (fail-open): {e}")
-        return True
+    """Entitlement do add-on Rider (trial libera para avaliação)."""
+    return workspace_has_addon(supabase, workspace_id, "addon_rider")
 
 
 def _parse_coords(text: str) -> tuple[float, float] | None:
@@ -104,8 +95,8 @@ def _distance(origin: str, destination: str) -> tuple[float, int] | None:
                     km = element["distance"]["value"] / 1000
                     minutes = round(element["duration"]["value"] / 60)
                     return round(km, 2), minutes
-        except Exception as e:
-            print(f"[rider_tools] Distance Matrix failed: {e}")
+        except Exception as exc:
+            logger.warning("_distance: falha de operação (%s)", type(exc).__name__)
 
     if o_coords and d_coords:
         km = _haversine_km(o_coords, d_coords) * 1.4  # fator de rota urbana
@@ -157,6 +148,7 @@ def create_rider_tools(supabase: Client, workspace_id: str, lead_id: str) -> dic
             supabase.table("rider_rides")
             .select("*, rider_drivers!rider_rides_driver_id_fkey(name, phone, vehicle_description, plate)")
             .eq("workspace_id", workspace_id)
+            .eq("rider_drivers.workspace_id", workspace_id)
             .eq("lead_id", lead_id)
             .in_("status", ["searching", "assigned", "started"])
             .order("created_at", desc=True)
@@ -201,8 +193,9 @@ def create_rider_tools(supabase: Client, workspace_id: str, lead_id: str) -> dic
                 f"VALOR: R$ {price:.2f}\n"
                 f"Se o passageiro aprovar, use request_ride para chamar um motorista."
             )
-        except Exception as e:
-            return f"Erro ao cotar corrida: {e}"
+        except Exception as exc:
+            logger.warning("quote_ride: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao cotar corrida"
 
     @tool
     def request_ride(origin: str, destination: str, vehicle_type: str = "car", payment_method: str = "cash") -> str:
@@ -251,7 +244,7 @@ def create_rider_tools(supabase: Client, workspace_id: str, lead_id: str) -> dic
             lead = {}
             try:
                 lead = (
-                    supabase.table("leads").select("name, phone").eq("id", lead_id).single().execute()
+                    supabase.table("leads").select("name, phone").eq("id", lead_id).eq("workspace_id", workspace_id).single().execute()
                 ).data or {}
             except Exception:
                 pass
@@ -305,10 +298,14 @@ def create_rider_tools(supabase: Client, workspace_id: str, lead_id: str) -> dic
                         data = resp.json() if resp.content else {}
                         if resp.is_success and data.get("dispatched"):
                             dispatch_msg = "Motorista sendo acionado agora."
+                        elif resp.is_success:
+                            dispatch_msg = "Despacho em processamento."
                         else:
-                            dispatch_msg = data.get("error") or "Despacho em processamento."
-                except Exception as e:
-                    dispatch_msg = f"⚠️ Falha ao acionar despacho: {e}"
+                            logger.warning("Falha no despacho (HTTP %s)", resp.status_code)
+                            dispatch_msg = "⚠️ Falha ao acionar despacho."
+                except Exception as exc:
+                    logger.warning("Falha ao acionar despacho (%s)", type(exc).__name__)
+                    dispatch_msg = "⚠️ Falha ao acionar despacho"
 
             pix_msg = ""
             if payment_method == "pix" and price:
@@ -337,13 +334,14 @@ def create_rider_tools(supabase: Client, workspace_id: str, lead_id: str) -> dic
                         if resp.is_success and inv.get("id"):
                             supabase.table("rider_rides").update(
                                 {"payment_id": inv["id"]}
-                            ).eq("id", ride_id).execute()
+                            ).eq("id", ride_id).eq("workspace_id", workspace_id).execute()
                             if inv.get("pix_code"):
                                 pix_msg = f"\nPIX Copia e Cola: {inv['pix_code']}"
                             elif inv.get("payment_url"):
                                 pix_msg = f"\nLink de pagamento: {inv['payment_url']}"
-                except Exception as e:
-                    pix_msg = f"\n⚠️ Falha ao gerar Pix: {e}"
+                except Exception as exc:
+                    logger.warning("Falha ao gerar Pix da corrida (%s)", type(exc).__name__)
+                    pix_msg = "\n⚠️ Falha ao gerar Pix"
 
             price_line = f"Valor: R$ {price:.2f}\n" if price else ""
             return (
@@ -355,8 +353,9 @@ def create_rider_tools(supabase: Client, workspace_id: str, lead_id: str) -> dic
                 f"Avise o passageiro que confirmaremos assim que um motorista aceitar."
                 f"{pix_msg}"
             )
-        except Exception as e:
-            return f"Erro ao solicitar corrida: {e}"
+        except Exception as exc:
+            logger.warning("request_ride: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao solicitar corrida"
 
     @tool
     def check_ride_status() -> str:
@@ -399,8 +398,9 @@ def create_rider_tools(supabase: Client, workspace_id: str, lead_id: str) -> dic
                 d_desc = " - ".join(filter(None, [driver.get("vehicle_description"), driver.get("plate")]))
                 lines.append(f"Motorista: {driver.get('name')}{f' ({d_desc})' if d_desc else ''}")
             return "\n".join(lines)
-        except Exception as e:
-            return f"Erro ao consultar corrida: {e}"
+        except Exception as exc:
+            logger.warning("check_ride_status: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao consultar corrida"
 
     @tool
     def cancel_ride() -> str:
@@ -415,7 +415,7 @@ def create_rider_tools(supabase: Client, workspace_id: str, lead_id: str) -> dic
             supabase.table("rider_rides").update({
                 "status": "cancelled",
                 "cancelled_at": datetime.now(timezone.utc).isoformat(),
-            }).eq("id", ride["id"]).execute()
+            }).eq("id", ride["id"]).eq("workspace_id", workspace_id).execute()
 
             # Avisa o motorista se já estava atribuído
             driver = ride.get("rider_drivers")
@@ -437,8 +437,9 @@ def create_rider_tools(supabase: Client, workspace_id: str, lead_id: str) -> dic
                         pass
 
             return "✅ Corrida cancelada. Informe o passageiro."
-        except Exception as e:
-            return f"Erro ao cancelar corrida: {e}"
+        except Exception as exc:
+            logger.warning("cancel_ride: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao cancelar corrida"
 
     return {
         "quote_ride": quote_ride,

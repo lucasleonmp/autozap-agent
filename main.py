@@ -10,6 +10,10 @@ import time
 import logging
 import traceback
 import asyncio
+import hmac
+from contextlib import asynccontextmanager
+from functools import lru_cache
+from uuid import UUID
 
 # Load .env for local dev
 try:
@@ -18,10 +22,12 @@ try:
 except ImportError:
     pass
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi.routing import APIRoute
 from fastapi.responses import Response
 from pydantic import BaseModel
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 # ─── Logging ───
 logging.basicConfig(
@@ -31,15 +37,54 @@ logging.basicConfig(
 )
 logger = logging.getLogger("autozap")
 
-# ─── App ───
-app = FastAPI(title="Autozap Agent", version="1.0.0")
+# HTTP client URLs can contain customer data in query parameters.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.voice_slots = asyncio.Semaphore(2)
+    if not os.environ.get("AGENT_SECRET"):
+        logger.error("AGENT_SECRET ausente. Rotas protegidas indisponíveis.")
+    yield
+
+
+def _require_agent_secret(request: Request) -> None:
+    agent_secret = os.environ.get("AGENT_SECRET")
+    if not agent_secret:
+        raise HTTPException(status_code=503, detail="service_unavailable")
+
+    headers = request.headers.getlist("authorization")
+    auth = headers[0] if len(headers) == 1 else ""
+    scheme, _, token = auth.partition(" ")
+    if (
+        scheme.lower() != "bearer"
+        or not token
+        or any(char.isspace() for char in token)
+        or not hmac.compare_digest(token.encode(), agent_secret.encode())
+    ):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+class AgentSecretRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def authenticated(request: Request):
+            _require_agent_secret(request)
+            return await handler(request)
+
+        return authenticated
+
+
+app = FastAPI(title="Autozap Agent", version="1.0.0", lifespan=lifespan)
+protected = APIRouter(route_class=AgentSecretRoute)
+
+# Worst case: 0.25 s slot wait + 3 s upload + 2 s probe + 10 s encode + 2 s post-probe = 17.25 s.
+VOICE_SLOT_WAIT_SECONDS = 0.25
+VOICE_READ_TIMEOUT_SECONDS = 3
+# Also used by ASGI transports that do not run the lifespan.
+app.state.voice_slots = asyncio.Semaphore(2)
 
 
 # ─── Models ───
@@ -77,11 +122,36 @@ def _get_agent_class():
     return _agent_class
 
 
+@lru_cache(maxsize=1)
+def get_supabase():
+    from supabase import create_client
+
+    return create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"])
+
+
+def _find_lead(lead_id: str, workspace_id: str) -> dict | None:
+    try:
+        UUID(lead_id)
+        UUID(workspace_id)
+    except ValueError:
+        return None
+
+    result = (
+        get_supabase().table("leads")
+        .select("name")
+        .eq("id", lead_id)
+        .eq("workspace_id", workspace_id)
+        .limit(1)
+        .execute()
+    )
+    return result.data[0] if result.data else None
+
+
 def get_agent(ai_api_key=None, ai_model=None):
     AgentClass = _get_agent_class()
     key = f"{ai_api_key or 'env'}:{ai_model or 'default'}"
     if key not in _agents:
-        _agents[key] = AgentClass(ai_api_key=ai_api_key, ai_model=ai_model)
+        _agents[key] = AgentClass(ai_api_key=ai_api_key, ai_model=ai_model, supabase=get_supabase())
     return _agents[key]
 
 
@@ -92,48 +162,103 @@ async def health():
     return {"status": "ok", "service": "autozap-agent", "version": "1.0.0"}
 
 
-def _require_agent_secret(request: Request) -> None:
-    agent_secret = os.environ.get("AGENT_SECRET", "")
-    if not agent_secret:
-        return
-    auth = request.headers.get("authorization", "")
-    if auth.replace("Bearer ", "") != agent_secret:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+class VoiceUploadTooLarge(MultiPartException):
+    pass
 
 
-@app.post("/transcode/voice")
-async def transcode_voice_route(request: Request):
-    _require_agent_secret(request)
-    from agent.voice_transcode import VoiceTranscodeError, transcode_voice
+async def _voice_chunks(request: Request, max_bytes: int):
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > max_bytes:
+            raise VoiceUploadTooLarge("input exceeds 16 MB")
+        yield chunk
 
-    content_type = (request.headers.get("content-type") or "").lower()
+
+async def _read_voice(request: Request, max_bytes: int):
     mime_type = request.headers.get("content-type")
-    if content_type.startswith("multipart/form-data"):
-        form = await request.form()
+    chunks = _voice_chunks(request, max_bytes)
+    if not (mime_type or "").lower().startswith("multipart/form-data"):
+        return b"".join([chunk async for chunk in chunks]), mime_type
+
+    # Enforce the byte cap before passing each chunk to the multipart parser.
+    form = await MultiPartParser(request.headers, chunks).parse()
+    try:
         upload = form.get("file")
-        if hasattr(upload, "read"):
-            raw = await upload.read()
-            mime_type = getattr(upload, "content_type", None) or form.get("mime_type") or mime_type
-        else:
-            raw = b""
-    else:
-        raw = await request.body()
+        if isinstance(upload, UploadFile):
+            declared_mime = form.get("mime_type")
+            if not isinstance(declared_mime, str):
+                declared_mime = None
+            return await upload.read(), upload.content_type or declared_mime or mime_type
+        return b"", mime_type
+    finally:
+        await form.close()
+
+
+@protected.post("/transcode/voice")
+async def transcode_voice_route(request: Request):
+    from agent.voice_transcode import MAX_INPUT_BYTES, VoiceTranscodeError, transcode_voice
+
+    def voice_error(status_code: int, message: str):
+        return HTTPException(
+            status_code=status_code,
+            detail={"code": "AZ4_VOICE_TRANSCODE_FAILED", "message": message},
+        )
+
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isascii() and content_length.isdecimal():
+        size = content_length.lstrip("0") or "0"
+        if len(size) > len(str(MAX_INPUT_BYTES)) or int(size) > MAX_INPUT_BYTES:
+            raise voice_error(413, "input exceeds 16 MB")
+
+    slots = request.app.state.voice_slots
+
+    def release_slot(task: asyncio.Task):
+        slots.release()
+        if not task.cancelled():
+            task.exception()
 
     try:
-        output = await asyncio.to_thread(transcode_voice, raw, mime_type)
+        await asyncio.wait_for(slots.acquire(), timeout=VOICE_SLOT_WAIT_SECONDS)
+    except TimeoutError:
+        raise voice_error(503, "encoder busy") from None
+
+    encoding = None
+    try:
+        async with asyncio.timeout(VOICE_READ_TIMEOUT_SECONDS):
+            raw, mime_type = await _read_voice(request, MAX_INPUT_BYTES)
+        encoding = asyncio.create_task(asyncio.to_thread(transcode_voice, raw, mime_type))
+        # A cancelled request must keep its slot until the encoder thread exits.
+        encoding.add_done_callback(release_slot)
+        output = await asyncio.shield(encoding)
+    except VoiceUploadTooLarge:
+        raise voice_error(413, "input exceeds 16 MB") from None
+    except MultiPartException:
+        raise voice_error(400, "invalid multipart upload") from None
+    except TimeoutError:
+        raise voice_error(408, "upload timeout") from None
     except VoiceTranscodeError as exc:
         raise HTTPException(
             status_code=422,
             detail={"code": exc.code, "message": str(exc)},
         ) from exc
+    finally:
+        if encoding is None:
+            slots.release()
     return Response(content=output, media_type="audio/ogg")
 
 
-@app.post("/process", response_model=ProcessResponse)
-async def process_message(req: ProcessRequest, request: Request):
-    _require_agent_secret(request)
-
+@protected.post("/process", response_model=ProcessResponse)
+async def process_message(req: ProcessRequest):
     start = time.time()
+    try:
+        lead = await asyncio.to_thread(_find_lead, req.lead_id, req.workspace_id)
+    except Exception as exc:
+        _log_process_error(req, exc)
+        raise HTTPException(status_code=500, detail="internal_error") from None
+    if lead is None:
+        raise HTTPException(status_code=404, detail="lead_not_found")
+
     try:
         agent_instance = get_agent(req.ai_api_key, req.ai_model)
         result = await agent_instance.process(
@@ -144,18 +269,34 @@ async def process_message(req: ProcessRequest, request: Request):
             agent_config=req.agent_config,
             instance_id=req.instance_id,
             edge_knowledge_context=req.knowledge_context,
+            lead_name=lead.get("name"),
         )
         ms = (time.time() - start) * 1000
-        logger.info(f"lead={req.lead_id[:8]}... tools={result.get('tools_used',[])} {ms:.0f}ms")
+        logger.info("lead=%r %.0fms", req.lead_id[:8], ms)
         return ProcessResponse(
             response=result.get("response"),
             status=result.get("status", "success"),
             tools_used=result.get("tools_used", []),
             latency_ms=round(ms, 1),
         )
-    except Exception as e:
-        logger.error(f"Error: {e}\n{traceback.format_exc()}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        _log_process_error(req, exc)
+        raise HTTPException(status_code=500, detail="internal_error") from None
+
+
+def _log_process_error(req: ProcessRequest, exc: Exception):
+    # Exception messages from dependencies may contain conversation text.
+    frames = traceback.extract_tb(exc.__traceback__)
+    logger.error(
+        "/process lead=%r workspace=%r %s\n%s",
+        req.lead_id[:8],
+        req.workspace_id[:8],
+        type(exc).__name__,
+        "\n".join(f'  File "{frame.filename}", line {frame.lineno}, in {frame.name}' for frame in frames),
+    )
+
+
+app.include_router(protected)
 
 
 # ─── Startup ───

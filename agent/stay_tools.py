@@ -9,11 +9,16 @@ Habilitadas apenas quando o workspace tem o add-on Stay ativo
 (gating no wizard/enabled_tools do agente).
 """
 
+import logging
 from datetime import datetime, timezone, timedelta, date
 from langchain_core.tools import tool
 from supabase import Client
 import os
 import httpx
+
+from .entitlements import workspace_has_addon
+
+logger = logging.getLogger(__name__)
 
 # Percentual padrão do sinal para confirmar a reserva
 DEPOSIT_PERCENT = 30
@@ -31,26 +36,8 @@ STAY_TOOL_NAMES = (
 
 
 def workspace_has_stay(supabase: Client, workspace_id: str) -> bool:
-    """Entitlement do add-on Stay (trial libera para avaliação).
-
-    Fail-open quando não há linha de assinatura para o workspace
-    (ex.: sub-workspaces cujo billing vive no workspace principal).
-    """
-    try:
-        result = (
-            supabase.table("subscriptions")
-            .select("addon_stay, plan_type")
-            .eq("workspace_id", workspace_id)
-            .limit(1)
-            .execute()
-        )
-        if not result.data:
-            return True
-        sub = result.data[0]
-        return bool(sub.get("addon_stay")) or sub.get("plan_type") == "trial"
-    except Exception as e:
-        print(f"[stay_tools] entitlement check failed (fail-open): {e}")
-        return True
+    """Entitlement do add-on Stay (trial libera para avaliação)."""
+    return workspace_has_addon(supabase, workspace_id, "addon_stay")
 
 
 def _parse_date(value: str) -> date | None:
@@ -83,8 +70,9 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
     def _active_units() -> list[dict]:
         result = (
             supabase.table("stay_units")
-            .select("id, name, description, capacity, base_rate, min_nights, property_id, stay_properties(name, check_in_time, check_out_time, policies, active)")
+            .select("id, name, description, capacity, base_rate, min_nights, property_id, stay_properties!inner(name, check_in_time, check_out_time, policies, active)")
             .eq("workspace_id", workspace_id)
+            .eq("stay_properties.workspace_id", workspace_id)
             .eq("active", True)
             .execute()
         )
@@ -99,6 +87,7 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
             supabase.table("stay_reservations")
             .select("id, check_in, check_out, status")
             .eq("unit_id", unit_id)
+            .eq("workspace_id", workspace_id)
             .in_("status", list(ACTIVE_STATUSES))
             .lt("check_in", check_out.isoformat())
             .gt("check_out", check_in.isoformat())
@@ -113,6 +102,7 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
             supabase.table("stay_blocks")
             .select("id")
             .eq("unit_id", unit_id)
+            .eq("workspace_id", workspace_id)
             .lte("start_date", (check_out - timedelta(days=1)).isoformat())
             .gte("end_date", check_in.isoformat())
             .limit(1)
@@ -125,6 +115,7 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
             supabase.table("stay_rate_overrides")
             .select("start_date, end_date, rate, min_nights")
             .eq("unit_id", unit_id)
+            .eq("workspace_id", workspace_id)
             .lte("start_date", (check_out - timedelta(days=1)).isoformat())
             .gte("end_date", check_in.isoformat())
             .execute()
@@ -207,8 +198,9 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                 f"Disponibilidade de {ci.strftime('%d/%m/%Y')} a {co.strftime('%d/%m/%Y')} "
                 f"({nights} noite(s), {guests} hóspede(s)):\n" + "\n".join(available)
             )
-        except Exception as e:
-            return f"Erro ao consultar disponibilidade: {e}"
+        except Exception as exc:
+            logger.warning("check_stay_availability: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao consultar disponibilidade"
 
     @tool
     def quote_stay(unit_name: str, check_in: str, check_out: str, guests: int = 1) -> str:
@@ -258,8 +250,9 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                 lines.append(f"Políticas: {prop['policies'][:200]}")
             lines.append("Se o hóspede aprovar, use create_stay_reservation para reservar e enviar o Pix do sinal.")
             return "\n".join(lines)
-        except Exception as e:
-            return f"Erro ao cotar estadia: {e}"
+        except Exception as exc:
+            logger.warning("quote_stay: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao cotar estadia"
 
     @tool
     def create_stay_reservation(unit_name: str, check_in: str, check_out: str, guest_name: str, guests: int = 1, notes: str = "") -> str:
@@ -298,7 +291,7 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
 
             lead_phone = None
             try:
-                lead = supabase.table("leads").select("phone").eq("id", lead_id).single().execute()
+                lead = supabase.table("leads").select("phone").eq("id", lead_id).eq("workspace_id", workspace_id).single().execute()
                 lead_phone = (lead.data or {}).get("phone")
             except Exception:
                 pass
@@ -365,7 +358,7 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                         if resp.is_success and inv.get("id"):
                             supabase.table("stay_reservations").update(
                                 {"payment_id": inv["id"]}
-                            ).eq("id", reservation_id).execute()
+                            ).eq("id", reservation_id).eq("workspace_id", workspace_id).execute()
                             if inv.get("payment_url"):
                                 payment_msg = f"Link de pagamento do sinal: {inv['payment_url']}"
                             elif inv.get("pix_code"):
@@ -377,8 +370,9 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                                 "⚠️ Não foi possível gerar o Pix automaticamente. "
                                 "Peça ao administrador para verificar o gateway de pagamento."
                             )
-                except Exception as pay_err:
-                    payment_msg = f"⚠️ Falha ao gerar cobrança do sinal: {pay_err}"
+                except Exception as exc:
+                    logger.warning("Falha ao gerar cobrança do sinal (%s)", type(exc).__name__)
+                    payment_msg = "⚠️ Falha ao gerar cobrança do sinal"
 
             return (
                 f"✅ Reserva criada (aguardando sinal)!\n"
@@ -390,8 +384,9 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                 f"A unidade fica reservada por {HOLD_HOURS}h aguardando o pagamento do sinal. "
                 f"Após a confirmação do Pix a reserva é confirmada automaticamente."
             )
-        except Exception as e:
-            return f"Erro ao criar reserva: {e}"
+        except Exception as exc:
+            logger.warning("create_stay_reservation: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao criar reserva"
 
     @tool
     def manage_stay_reservation(action: str, new_check_in: str = "", new_check_out: str = "") -> str:
@@ -408,6 +403,7 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                 supabase.table("stay_reservations")
                 .select("id, check_in, check_out, guests, total_amount, deposit_amount, deposit_status, status, unit_id, stay_units(name)")
                 .eq("workspace_id", workspace_id)
+                .eq("stay_units.workspace_id", workspace_id)
                 .eq("lead_id", lead_id)
                 .in_("status", ["pending", "confirmed", "checked_in"])
                 .order("check_in", desc=False)
@@ -444,7 +440,7 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
             if action == "cancel":
                 supabase.table("stay_reservations").update(
                     {"status": "cancelled"}
-                ).eq("id", target["id"]).execute()
+                ).eq("id", target["id"]).eq("workspace_id", workspace_id).execute()
                 return (
                     f"✅ Reserva na unidade {unit_name} "
                     f"({_parse_date(target['check_in']).strftime('%d/%m/%Y')}) cancelada. "
@@ -462,6 +458,7 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                     supabase.table("stay_units")
                     .select("id, name, base_rate, min_nights")
                     .eq("id", target["unit_id"])
+                    .eq("workspace_id", workspace_id)
                     .single()
                     .execute()
                 ).data
@@ -475,7 +472,7 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                     "check_out": co.isoformat(),
                     "total_amount": total,
                     "nightly_rate": round(total / nights, 2) if nights else 0,
-                }).eq("id", target["id"]).execute()
+                }).eq("id", target["id"]).eq("workspace_id", workspace_id).execute()
 
                 return (
                     f"✅ Reserva remarcada!\n"
@@ -490,8 +487,9 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                 )
 
             return "[ERRO] Ação inválida. Use 'list', 'cancel' ou 'reschedule'."
-        except Exception as e:
-            return f"Erro ao gerenciar reserva: {e}"
+        except Exception as exc:
+            logger.warning("manage_stay_reservation: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao gerenciar reserva"
 
     return {
         "check_stay_availability": check_stay_availability,
