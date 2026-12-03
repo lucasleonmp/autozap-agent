@@ -9,6 +9,8 @@ da conversa, sem precisar de keyword matching.
 """
 
 import logging
+import re
+from datetime import date as CalendarDate
 from datetime import datetime, timezone, timedelta
 from langchain_core.tools import tool
 from supabase import Client
@@ -16,11 +18,23 @@ import json
 import os
 import httpx
 
+from .calendar_time import CALENDAR_TZ, local_to_utc, parse_db_timestamp
 from .stay_tools import create_stay_tools, workspace_has_stay, STAY_TOOL_NAMES
 from .rider_tools import create_rider_tools, workspace_has_rider, RIDER_TOOL_NAMES
 
 
 logger = logging.getLogger(__name__)
+OCCUPYING_STATUSES = ["scheduled", "confirmed", "pending_lead", "pending_owner", "rescheduled"]
+AGENDA_UNAVAILABLE = "A agenda está temporariamente indisponível. Tente novamente mais tarde."
+
+
+def _clean_clock(value: str) -> str:
+    clock = re.sub(r"[^0-9:]", "", value)
+    if len(clock) in (1, 2):
+        return f"{clock.zfill(2)}:00"
+    if len(clock) == 4 and ":" not in clock:
+        return f"{clock[:2]}:{clock[2:]}"
+    return clock[:5] if ":" in clock else clock
 
 
 def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id: str | None = None, enabled_tools: list[str] | None = None):
@@ -54,7 +68,7 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 return "Informações do lead não encontradas."
 
             lead = result.data
-            created = datetime.fromisoformat(lead["created_at"].replace("Z", "+00:00"))
+            created = parse_db_timestamp(lead["created_at"])
             days_since = (datetime.now(timezone.utc) - created).days
             meta = lead.get("metadata") or {}
 
@@ -254,13 +268,12 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
 
     def _get_professionals() -> list[dict]:
         """Bookable professionals of the workspace ([] = single shared agenda)."""
-        try:
-            result = supabase.rpc(
-                "get_bookable_professionals", {"p_workspace_id": workspace_id}
-            ).execute()
-            return result.data or []
-        except Exception:
-            return []
+        result = supabase.rpc(
+            "get_bookable_professionals", {"p_workspace_id": workspace_id}
+        ).execute()
+        if not isinstance(result.data, list):
+            raise ValueError("Invalid professionals response")
+        return result.data
 
     def _format_professionals(professionals: list[dict]) -> str:
         lines = []
@@ -315,42 +328,70 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
             + _format_professionals(professionals)
         )
 
-    def _working_windows(professional: dict | None, date: str):
-        """UTC (start, end) windows the professional attends on this date.
+    def _working_windows(professional: dict | None, day: CalendarDate) -> list[tuple[datetime, datetime]]:
+        """Janelas UTC do expediente na data local."""
+        hours = (professional or {}).get("working_hours")
+        if not hours:
+            return [(local_to_utc(day, "08:00"), local_to_utc(day, "18:00"))]
 
-        Returns None when there is no configured schedule (fall back to the
-        default 08-18 window); [] when the professional does not attend that day.
-        """
-        if not professional:
-            return None
-        wh = professional.get("working_hours") or {}
-        if not wh:
-            return None
-        key = WEEKDAY_KEYS[datetime.fromisoformat(date).weekday()]
         windows = []
-        for w in wh.get(key) or []:
+        for window in hours.get(WEEKDAY_KEYS[day.weekday()]) or []:
             try:
-                s = datetime.fromisoformat(f"{date}T{w['start']}:00-03:00").astimezone(timezone.utc)
-                e = datetime.fromisoformat(f"{date}T{w['end']}:00-03:00").astimezone(timezone.utc)
-                if e > s:
-                    windows.append((s, e))
+                start = local_to_utc(day, window["start"])
+                end = local_to_utc(day, window["end"])
+                if end > start:
+                    windows.append((start, end))
             except (KeyError, ValueError):
                 continue
         return windows
 
-    def _appointment_conflicts(start_utc, end_utc, professional: dict | None) -> bool:
+    def _overlapping_appointments(start, end, professional, columns, ignore_id=None):
         query = (
             supabase.table("appointments")
-            .select("id")
+            .select(columns)
             .eq("workspace_id", workspace_id)
-            .neq("status", "cancelled")
-            .lt("start_time", end_utc.isoformat())
-            .gt("end_time", start_utc.isoformat())
-            .limit(1)
+            .in_("status", OCCUPYING_STATUSES)
+            .lt("start_time", end.isoformat())
+            .gt("end_time", start.isoformat())
         )
         if professional:
             query = query.eq("professional_member_id", professional["member_id"])
-        return bool(query.execute().data)
+        if ignore_id:
+            query = query.neq("id", ignore_id)
+        return query
+
+    def _slot_error(day, start, end, professional, windows, ignore_id=None):
+        if end <= start:
+            return "A duração deste agendamento é inválida."
+        if start <= datetime.now(timezone.utc):
+            return "O horário informado já passou. Peça um horário futuro."
+        if not windows:
+            return f"{professional['name']} não atende em {day}. Peça outra data."
+        if not any(window_start <= start and end <= window_end for window_start, window_end in windows):
+            hours = ", ".join(
+                f"{s.astimezone(CALENDAR_TZ):%H:%M}–{e.astimezone(CALENDAR_TZ):%H:%M}"
+                for s, e in windows
+            )
+            return f"O horário está fora do expediente em {day}. Horários nesse dia: {hours}."
+        if _overlapping_appointments(start, end, professional, "id", ignore_id).limit(1).execute().data:
+            return f"O horário {day} às {start.astimezone(CALENDAR_TZ):%H:%M} já está OCUPADO."
+        return None
+
+    def _upcoming_appointments(columns):
+        return (
+            supabase.table("appointments")
+            .select(columns)
+            .eq("lead_id", lead_id)
+            .eq("workspace_id", workspace_id)
+            .in_("status", OCCUPYING_STATUSES)
+            .gte("start_time", datetime.now(timezone.utc).isoformat())
+            .order("start_time")
+            .order("id")
+        )
+
+    def _appointment_label(appointment):
+        start = parse_db_timestamp(appointment["start_time"]).astimezone(CALENDAR_TZ)
+        return f"{appointment['title']}: {start:%d/%m às %H:%M}"
 
     @tool
     def list_professionals() -> str:
@@ -368,47 +409,26 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
             )
         except Exception as exc:
             logger.warning("list_professionals: falha de operação (%s)", type(exc).__name__)
-            return "Erro ao listar profissionais"
+            return AGENDA_UNAVAILABLE
 
     @tool
-    def check_appointments(query: str = "") -> str:
-        """Consulta os agendamentos existentes do cliente.
-        Use quando o cliente perguntar sobre horários, consultas marcadas,
-        ou quando precisar verificar disponibilidade.
-
-        Args:
-            query: Descrição do que procurar (ex: "próximos agendamentos")
+    def check_appointments() -> str:
+        """Consulta os próximos agendamentos do cliente.
+        Use quando o cliente perguntar sobre consultas marcadas.
+        Para consultar horários livres, use check_availability.
         """
         try:
-            now = datetime.now(timezone.utc).isoformat()
-            result = (
-                supabase.table("appointments")
-                .select("title, start_time, end_time, status")
-                .eq("lead_id", lead_id)
-                .eq("workspace_id", workspace_id)
-                .neq("status", "cancelled")
-                .gte("start_time", now)
-                .order("start_time", desc=False)
-                .limit(5)
-                .execute()
-            )
-
+            result = _upcoming_appointments("id, title, start_time, status").limit(5).execute()
             if not result.data:
                 return "O cliente não tem agendamentos futuros."
 
-            appointments = []
-            for a in result.data:
-                start = datetime.fromisoformat(a["start_time"].replace("Z", "+00:00"))
-                local_start = start - timedelta(hours=3)  # UTC-3
-                appointments.append(
-                    f"- {a['title']}: {local_start.strftime('%d/%m às %H:%M')} ({a['status']})"
-                )
-
-            return f"Agendamentos do cliente:\n" + "\n".join(appointments)
-
+            appointments = [
+                f"- {_appointment_label(a)} ({a['status']})" for a in result.data
+            ]
+            return "Agendamentos do cliente:\n" + "\n".join(appointments)
         except Exception as exc:
             logger.warning("check_appointments: falha de operação (%s)", type(exc).__name__)
-            return "Erro ao consultar agendamentos"
+            return AGENDA_UNAVAILABLE
 
     @tool
     def check_availability(date: str, time: str = "", professional: str = "") -> str:
@@ -422,112 +442,62 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
             time: Horário no formato HH:MM (opcional)
             professional: Nome do profissional desejado (obrigatório quando há mais de um)
         """
-        import re
         try:
-            professionals = _get_professionals()
-            prof, err = _resolve_professional(professional, professionals)
-            if err:
-                return err
+            day = CalendarDate.fromisoformat(date)
+            clean_time = _clean_clock(time) if time else ""
+            start = local_to_utc(day, clean_time) if time else None
+        except ValueError:
+            return "[ERRO] Data ou horário inválido. Use YYYY-MM-DD e HH:MM."
+
+        try:
+            prof, error = _resolve_professional(professional, _get_professionals())
+            if error:
+                return error
 
             duration = int(prof["appointment_duration_minutes"]) if prof else 60
-            windows = _working_windows(prof, date)
-            prof_label = f" com {prof['name']}" if prof else ""
+            if duration <= 0:
+                raise ValueError("Invalid appointment duration")
+            slot_length = timedelta(minutes=duration)
+            windows = _working_windows(prof, day)
+            who = f" com {prof['name']}" if prof else ""
 
-            if windows is not None and not windows:
-                days = [
-                    WEEKDAY_LABELS[k]
-                    for k in WEEKDAY_KEYS
-                    if (prof.get("working_hours") or {}).get(k)
-                ]
-                days_txt = ", ".join(days) if days else "nenhum dia configurado"
-                return (
-                    f"{prof['name']} não atende em {date}. Dias de atendimento: {days_txt}."
-                )
+            if start is not None:
+                error = _slot_error(day, start, start + slot_length, prof, windows)
+                return error or f"O horário {date} às {clean_time}{who} está DISPONÍVEL! ✅"
 
-            if time:
-                # Robust time cleaning (e.g., '10h' -> '10:00', '10:00:00' -> '10:00')
-                clean_time = re.sub(r'[^0-9:]', '', time)
-                if len(clean_time) == 1 or len(clean_time) == 2:
-                    clean_time = f"{clean_time.zfill(2)}:00"
-                elif len(clean_time) >= 5 and clean_time.count(':') >= 1:
-                    clean_time = clean_time[:5]
-                elif len(clean_time) == 4 and ':' not in clean_time:
-                    clean_time = f"{clean_time[:2]}:{clean_time[2:]}"
+            if not windows:
+                return f"{prof['name']} não atende em {date}. Peça outra data."
 
-                try:
-                    start_dt = datetime.fromisoformat(f"{date}T{clean_time}:00-03:00")
-                except ValueError:
-                    return f"[ERRO] Formato de data/hora inválido. Recebido date='{date}' e time='{time}'. Corrija e tente novamente."
-
-                start_utc = start_dt.astimezone(timezone.utc)
-                end_utc = start_utc + timedelta(minutes=duration)
-
-                if windows is not None and not any(
-                    s <= start_utc and end_utc <= e for s, e in windows
-                ):
-                    hours_txt = ", ".join(
-                        f"{(s + timedelta(hours=-3)).strftime('%H:%M')}–{(e + timedelta(hours=-3)).strftime('%H:%M')}"
-                        for s, e in windows
-                    )
-                    return (
-                        f"{date} às {clean_time} está FORA do horário de atendimento"
-                        f"{prof_label}. Horários nesse dia: {hours_txt}."
-                    )
-
-                if _appointment_conflicts(start_utc, end_utc, prof):
-                    return f"O horário {date} às {clean_time}{prof_label} já está OCUPADO."
-                return f"O horário {date} às {clean_time}{prof_label} está DISPONÍVEL! ✅"
-
-            # No specific time: list free slots (or busy times in legacy mode)
-            if windows is None:
-                windows = [(
-                    datetime.fromisoformat(f"{date}T08:00:00-03:00").astimezone(timezone.utc),
-                    datetime.fromisoformat(f"{date}T18:00:00-03:00").astimezone(timezone.utc),
-                )]
-
-            day_start = min(w[0] for w in windows)
-            day_end = max(w[1] for w in windows)
-
-            busy_query = (
-                supabase.table("appointments")
-                .select("start_time, end_time")
-                .eq("workspace_id", workspace_id)
-                .neq("status", "cancelled")
-                .lt("start_time", day_end.isoformat())
-                .gt("end_time", day_start.isoformat())
-                .order("start_time", desc=False)
-            )
-            if prof:
-                busy_query = busy_query.eq("professional_member_id", prof["member_id"])
+            day_start = min(window[0] for window in windows)
+            day_end = max(window[1] for window in windows)
             busy = [
-                (
-                    datetime.fromisoformat(a["start_time"].replace("Z", "+00:00")),
-                    datetime.fromisoformat(a["end_time"].replace("Z", "+00:00")),
+                (parse_db_timestamp(a["start_time"]), parse_db_timestamp(a["end_time"]))
+                for a in (
+                    _overlapping_appointments(day_start, day_end, prof, "start_time, end_time")
+                    .execute().data or []
                 )
-                for a in (busy_query.execute().data or [])
             ]
-
+            now = datetime.now(timezone.utc)
             free_slots = []
-            for w_start, w_end in windows:
-                cursor = w_start
-                while cursor + timedelta(minutes=duration) <= w_end:
-                    slot_end = cursor + timedelta(minutes=duration)
-                    if not any(bs < slot_end and be > cursor for bs, be in busy):
-                        free_slots.append((cursor + timedelta(hours=-3)).strftime("%H:%M"))
+            for cursor, window_end in windows:
+                while cursor + slot_length <= window_end:
+                    slot_end = cursor + slot_length
+                    if cursor > now and not any(bs < slot_end and be > cursor for bs, be in busy):
+                        free_slots.append(cursor.astimezone(CALENDAR_TZ).strftime("%H:%M"))
                     cursor = slot_end
 
             if not free_slots:
-                return f"Não há horários livres em {date}{prof_label}."
+                return f"Não há horários livres em {date}{who}."
             shown = free_slots[:12]
             more = f" (e mais {len(free_slots) - 12})" if len(free_slots) > 12 else ""
             return (
-                f"Horários DISPONÍVEIS em {date}{prof_label} "
+                f"Horários DISPONÍVEIS em {date}{who} "
                 f"(duração {duration}min): {', '.join(shown)}{more}"
             )
 
         except Exception as exc:
             logger.warning("check_availability: falha de operação (%s)", type(exc).__name__)
-            return "[ERRO] Falha ao verificar disponibilidade. INFORME AO CLIENTE QUE OCORREU UM ERRO."
+            return AGENDA_UNAVAILABLE
 
     @tool
     def schedule_appointment(date: str, time: str, purpose: str = "Agendamento via WhatsApp", professional: str = "") -> str:
@@ -543,55 +513,23 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
             purpose: Descrição do motivo do agendamento
             professional: Nome do profissional com quem agendar (obrigatório quando há mais de um)
         """
-        import re
         try:
-            professionals = _get_professionals()
-            prof, err = _resolve_professional(professional, professionals)
-            if err:
-                return f"{err}\nO agendamento NÃO foi criado."
+            day = CalendarDate.fromisoformat(date)
+            clean_time = _clean_clock(time)
+            start_utc = local_to_utc(day, clean_time)
+        except ValueError:
+            return "[ERRO] Data ou horário inválido. O agendamento não foi criado."
+
+        try:
+            prof, error = _resolve_professional(professional, _get_professionals())
+            if error:
+                return f"{error}\nO agendamento não foi criado."
 
             duration = int(prof["appointment_duration_minutes"]) if prof else 60
-
-            # Robust time cleaning
-            clean_time = re.sub(r'[^0-9:]', '', time)
-            if len(clean_time) == 1 or len(clean_time) == 2:
-                clean_time = f"{clean_time.zfill(2)}:00"
-            elif len(clean_time) >= 5 and clean_time.count(':') >= 1:
-                clean_time = clean_time[:5]
-            elif len(clean_time) == 4 and ':' not in clean_time:
-                clean_time = f"{clean_time[:2]}:{clean_time[2:]}"
-
-            try:
-                start_dt = datetime.fromisoformat(f"{date}T{clean_time}:00-03:00")
-            except ValueError:
-                return f"[ERRO CRÍTICO] O formato de hora '{time}' ou data '{date}' é inválido. O agendamento NÃO foi criado."
-
-            start_utc = start_dt.astimezone(timezone.utc)
             end_utc = start_utc + timedelta(minutes=duration)
-
-            windows = _working_windows(prof, date)
-            if windows is not None:
-                if not windows:
-                    return (
-                        f"{prof['name']} não atende em {date}. O agendamento NÃO foi criado. "
-                        f"Use check_availability para achar outro dia."
-                    )
-                if not any(s <= start_utc and end_utc <= e for s, e in windows):
-                    hours_txt = ", ".join(
-                        f"{(s + timedelta(hours=-3)).strftime('%H:%M')}–{(e + timedelta(hours=-3)).strftime('%H:%M')}"
-                        for s, e in windows
-                    )
-                    return (
-                        f"{date} às {clean_time} está fora do horário de {prof['name']} "
-                        f"({hours_txt}). O agendamento NÃO foi criado."
-                    )
-
-            if _appointment_conflicts(start_utc, end_utc, prof):
-                who = f" com {prof['name']}" if prof else ""
-                return (
-                    f"O horário {date} às {clean_time}{who} já está OCUPADO. "
-                    f"O agendamento NÃO foi criado. Ofereça outro horário."
-                )
+            error = _slot_error(day, start_utc, end_utc, prof, _working_windows(prof, day))
+            if error:
+                return f"{error} O agendamento não foi criado."
 
             metadata = {"source": "whatsapp_agent"}
             title = purpose
@@ -620,7 +558,7 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
 
         except Exception as exc:
             logger.warning("schedule_appointment: falha de operação (%s)", type(exc).__name__)
-            return "[ERRO CRÍTICO] O agendamento FALHOU. NÃO DIGA QUE FOI CONFIRMADO."
+            return f"{AGENDA_UNAVAILABLE} O agendamento não foi confirmado."
 
     @tool
     def cancel_reschedule(action: str, appointment_title: str = "", new_date: str = "", new_time: str = "") -> str:
@@ -633,73 +571,79 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
             new_date: Nova data (YYYY-MM-DD) - obrigatório para reagendamento
             new_time: Novo horário (HH:MM) - obrigatório para reagendamento
         """
-        import re
-        try:
-            # Find the appointment
-            now = datetime.now(timezone.utc).isoformat()
-            query = (
-                supabase.table("appointments")
-                .select("id, title, start_time, end_time")
-                .eq("lead_id", lead_id)
-                .eq("workspace_id", workspace_id)
-                .neq("status", "cancelled")
-                .gte("start_time", now)
-                .order("start_time", desc=False)
-                .limit(5)
-                .execute()
-            )
+        if action not in {"cancel", "reschedule"}:
+            return "Ação inválida. Use 'cancel' ou 'reschedule'."
 
-            if not query.data:
+        try:
+            columns = "id, title, start_time, end_time, status, professional_member_id"
+            upcoming = []
+            page_size = 100
+            query = _upcoming_appointments(columns)
+            while True:
+                start = len(upcoming)
+                rows = query.range(start, start + page_size - 1).execute().data or []
+                upcoming.extend(rows)
+                if len(rows) < page_size:
+                    break
+
+            if not upcoming:
                 return "O cliente não tem agendamentos futuros para alterar."
 
-            # Find best match
-            target = query.data[0]  # Default to next appointment
-            if appointment_title:
-                for a in query.data:
-                    if appointment_title.lower() in a["title"].lower():
-                        target = a
-                        break
+            title = appointment_title.strip().casefold()
+            matches = [a for a in upcoming if title in a["title"].casefold()]
+            if len(matches) != 1:
+                options = "\n".join(f"- {_appointment_label(a)}" for a in upcoming)
+                return f"Qual destes agendamentos o cliente quer alterar?\n{options}"
+            target = matches[0]
+            changes = {"updated_at": datetime.now(timezone.utc).isoformat()}
 
             if action == "cancel":
-                supabase.table("appointments").update({
-                    "status": "cancelled",
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }).eq("id", target["id"]).eq("workspace_id", workspace_id).execute()
-
-                start = datetime.fromisoformat(target["start_time"].replace("Z", "+00:00")) - timedelta(hours=3)
-                return f"✅ Agendamento cancelado: {target['title']} ({start.strftime('%d/%m às %H:%M')})"
-
-            elif action == "reschedule":
-                if not new_date or not new_time:
-                    return "Para reagendar, informe a nova data (new_date) e horário (new_time)."
-
-                clean_time = re.sub(r'[^0-9:]', '', new_time)
-                if len(clean_time) <= 2:
-                    clean_time = f"{clean_time.zfill(2)}:00"
-                elif len(clean_time) >= 5:
-                    clean_time = clean_time[:5]
-
+                changes["status"] = "cancelled"
+                receipt = f"✅ Agendamento cancelado: {_appointment_label(target)}"
+            else:
                 try:
-                    new_start = datetime.fromisoformat(f"{new_date}T{clean_time}:00-03:00").astimezone(timezone.utc)
+                    day = CalendarDate.fromisoformat(new_date)
+                    clock = _clean_clock(new_time)
+                    new_start = local_to_utc(day, clock)
                 except ValueError:
-                    return f"[ERRO] Data/hora inválida: {new_date} {new_time}"
+                    return "[ERRO] Para reagendar, informe a nova data (YYYY-MM-DD) e horário (HH:MM)."
 
-                new_end = new_start + timedelta(hours=1)
+                professionals = _get_professionals()
+                member_id = target["professional_member_id"]
+                prof = next((p for p in professionals if p["member_id"] == member_id), None)
+                if member_id and prof is None:
+                    return "O profissional deste agendamento não está disponível para reagendamento."
 
-                supabase.table("appointments").update({
+                duration = parse_db_timestamp(target["end_time"]) - parse_db_timestamp(target["start_time"])
+                new_end = new_start + duration
+                error = _slot_error(
+                    day, new_start, new_end, prof, _working_windows(prof, day), ignore_id=target["id"],
+                )
+                if error:
+                    return f"{error} O agendamento não foi alterado."
+
+                changes.update({
                     "start_time": new_start.isoformat(),
                     "end_time": new_end.isoformat(),
                     "status": "rescheduled",
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }).eq("id", target["id"]).eq("workspace_id", workspace_id).execute()
+                })
+                receipt = f"✅ Agendamento reagendado: {target['title']} → {new_date} às {clock}"
 
-                return f"✅ Agendamento reagendado: {target['title']} → {new_date} às {clean_time}"
-            else:
-                return "Ação inválida. Use 'cancel' ou 'reschedule'."
+            updated = (
+                supabase.table("appointments").update(changes)
+                .eq("id", target["id"])
+                .eq("workspace_id", workspace_id)
+                .eq("lead_id", lead_id)
+                .eq("status", target["status"])
+                .eq("start_time", target["start_time"])
+                .eq("end_time", target["end_time"])
+                .execute()
+            )
+            return receipt if updated.data else "O agendamento mudou. Consulte os horários novamente."
 
         except Exception as exc:
             logger.warning("cancel_reschedule: falha de operação (%s)", type(exc).__name__)
-            return "Erro ao alterar agendamento"
+            return f"{AGENDA_UNAVAILABLE} A alteração não foi confirmada."
 
     def _recalc_deal_value() -> None:
         """Recalcula e persiste o deal_value do lead a partir dos quotes ativos."""
@@ -1047,7 +991,7 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
             for m in messages[-20:]:  # Last 20 relevant messages
                 direction = "👤 Cliente" if m["direction"] == "inbound" else "🤖 Agente"
                 content = (m.get("content") or "[mídia]")[:200]
-                dt = datetime.fromisoformat(m["created_at"].replace("Z", "+00:00")) - timedelta(hours=3)
+                dt = parse_db_timestamp(m["created_at"]).astimezone(CALENDAR_TZ)
                 history.append(f"[{dt.strftime('%d/%m %H:%M')}] {direction}: {content}")
 
             return f"Histórico ({len(history)} mensagens):\n" + "\n".join(history)
@@ -1096,7 +1040,7 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                     (o.get("description") or "").lower() + o.get("id", "")
                 ):
                     continue
-                dt = datetime.fromisoformat(o["created_at"].replace("Z", "+00:00")) - timedelta(hours=3)
+                dt = parse_db_timestamp(o["created_at"]).astimezone(CALENDAR_TZ)
                 status_label = status_map.get(o["status"], o["status"])
                 line = (
                     f"- {o['description'] or 'Sem descrição'} | R$ {o['amount']:.2f} | "
@@ -1129,7 +1073,7 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
         try:
             supabase_url = os.environ.get("SUPABASE_URL", "").rstrip("/")
             service_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
-            due_date = (datetime.now(timezone.utc) + timedelta(days=3)).strftime("%Y-%m-%d")
+            due_date = (datetime.now(CALENDAR_TZ).date() + timedelta(days=3)).isoformat()
 
             if supabase_url and service_key:
                 with httpx.Client(timeout=45.0) as client:
@@ -1294,8 +1238,8 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
             client_msgs = [m for m in messages if m["direction"] == "inbound"]
             agent_msgs = [m for m in messages if m["direction"] != "inbound"]
 
-            first_msg = datetime.fromisoformat(messages[0]["created_at"].replace("Z", "+00:00")) - timedelta(hours=3)
-            last_msg = datetime.fromisoformat(messages[-1]["created_at"].replace("Z", "+00:00")) - timedelta(hours=3)
+            first_msg = parse_db_timestamp(messages[0]["created_at"]).astimezone(CALENDAR_TZ)
+            last_msg = parse_db_timestamp(messages[-1]["created_at"]).astimezone(CALENDAR_TZ)
 
             # Extract key messages (first and last from each side)
             key_topics = []
@@ -1329,18 +1273,11 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
             days_from_now: Daqui a quantos dias (padrão: 1 = amanhã)
             time: Horário do lembrete (padrão: 09:00)
         """
-        import re
         try:
-            clean_time = re.sub(r'[^0-9:]', '', time)
-            if len(clean_time) <= 2:
-                clean_time = f"{clean_time.zfill(2)}:00"
-            elif len(clean_time) >= 5:
-                clean_time = clean_time[:5]
-
-            target_date = (datetime.now(timezone.utc) - timedelta(hours=3) + timedelta(days=days_from_now)).strftime("%Y-%m-%d")
-
+            clean_time = _clean_clock(time)
+            target_date = datetime.now(CALENDAR_TZ).date() + timedelta(days=days_from_now)
             try:
-                start_dt = datetime.fromisoformat(f"{target_date}T{clean_time}:00-03:00").astimezone(timezone.utc)
+                start_dt = local_to_utc(target_date, clean_time)
             except ValueError:
                 return f"[ERRO] Horário inválido: {time}"
 

@@ -7,7 +7,9 @@ perfil do lead e objetivo de negócio configurável.
 """
 
 import re
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
+
+from .calendar_time import CALENDAR_TZ
 
 _REFERENCE_TAG = re.compile(
     r"<\s*/?\s*(?:base_de_conhecimento|memoria)(?=[\s/>])[^<>]*>",
@@ -42,8 +44,7 @@ def build_system_prompt(
     use_emojis = personality.get("useEmojis", personality.get("use_emojis", True))
 
     # Timezone-aware date
-    tz_offset = behavior.get("timezone", -3)
-    now = datetime.now(timezone.utc) + timedelta(hours=tz_offset)
+    now = datetime.now(CALENDAR_TZ)
     date_str = now.strftime("%A, %d de %B de %Y, %H:%M")
 
     custom_prompt = agent_config.get("system_prompt", "")
