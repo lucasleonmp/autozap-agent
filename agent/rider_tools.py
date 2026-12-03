@@ -13,12 +13,13 @@ import math
 import os
 import re
 import logging
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 
 import httpx
 from langchain_core.tools import tool
 from supabase import Client
 
+from .calendar_time import CALENDAR_TZ
 from .entitlements import workspace_has_addon
 
 logger = logging.getLogger(__name__)
@@ -110,38 +111,41 @@ def create_rider_tools(supabase: Client, workspace_id: str, lead_id: str) -> dic
     """Cria as ferramentas Rider contextualizadas. Retorna {nome: tool}."""
 
     def _pricing(vehicle_type: str) -> dict:
-        try:
-            result = (
-                supabase.table("rider_pricing_rules")
-                .select("base_fare, per_km, minimum_fare, night_multiplier, night_start, night_end")
-                .eq("workspace_id", workspace_id)
-                .eq("vehicle_type", vehicle_type)
-                .eq("active", True)
-                .limit(1)
-                .execute()
-            )
-            if result.data:
-                return result.data[0]
-        except Exception:
-            pass
-        return dict(DEFAULT_PRICING)
+        result = (
+            supabase.table("rider_pricing_rules")
+            .select("base_fare, per_km, minimum_fare, night_multiplier, night_start, night_end")
+            .eq("workspace_id", workspace_id)
+            .eq("vehicle_type", vehicle_type)
+            .eq("active", True)
+            .limit(1)
+            .execute()
+        )
+        return result.data[0] if result.data else DEFAULT_PRICING
 
     def _price_for(km: float, vehicle_type: str) -> float:
-        rule = _pricing(vehicle_type)
-        price = float(rule.get("base_fare") or 0) + km * float(rule.get("per_km") or 0)
-        price = max(price, float(rule.get("minimum_fare") or 0))
+        if not math.isfinite(km) or km < 0:
+            raise ValueError("Invalid ride distance")
 
+        rule = _pricing(vehicle_type)
+        base = float(rule.get("base_fare") or 0)
+        per_km = float(rule.get("per_km") or 0)
+        minimum = float(rule.get("minimum_fare") or 0)
         multiplier = float(rule.get("night_multiplier") or 1)
+        if not all(math.isfinite(value) for value in (base, per_km, minimum, multiplier)):
+            raise ValueError("Invalid pricing rule")
+        price = max(base + km * per_km, minimum)
+
         if multiplier > 1:
-            # Horário local (Brasília)
-            local = datetime.now(timezone.utc) - timedelta(hours=3)
             start = str(rule.get("night_start") or "22:00")[:5]
             end = str(rule.get("night_end") or "06:00")[:5]
-            now_hm = local.strftime("%H:%M")
+            now_hm = datetime.now(CALENDAR_TZ).strftime("%H:%M")
             in_night = now_hm >= start or now_hm < end if start > end else start <= now_hm < end
             if in_night:
                 price *= multiplier
-        return round(price, 2)
+        price = round(price, 2)
+        if not math.isfinite(price) or price <= 0:
+            raise ValueError("Invalid ride price")
+        return price
 
     def _active_ride() -> dict | None:
         result = (
@@ -195,7 +199,7 @@ def create_rider_tools(supabase: Client, workspace_id: str, lead_id: str) -> dic
             )
         except Exception as exc:
             logger.warning("quote_ride: falha de operação (%s)", type(exc).__name__)
-            return "Erro ao cotar corrida"
+            return "Não foi possível calcular o preço da corrida agora. Tente novamente mais tarde."
 
     @tool
     def request_ride(origin: str, destination: str, vehicle_type: str = "car", payment_method: str = "cash") -> str:
@@ -221,9 +225,18 @@ def create_rider_tools(supabase: Client, workspace_id: str, lead_id: str) -> dic
                     f"(status: {existing['status']}). Use check_ride_status ou cancel_ride antes de pedir outra."
                 )
 
+            if not origin.strip() or not destination.strip():
+                return "Informe origem e destino. A corrida não foi solicitada."
+
             dist = _distance(origin, destination)
-            km, minutes = dist if dist else (None, None)
-            price = _price_for(km, vehicle_type) if km is not None else None
+            if not dist:
+                return "Não foi possível calcular a distância. A corrida não foi solicitada."
+            km, minutes = dist
+            try:
+                price = _price_for(km, vehicle_type)
+            except Exception as exc:
+                logger.warning("request_ride: falha ao precificar (%s)", type(exc).__name__)
+                return "Não foi possível calcular o preço. A corrida não foi solicitada."
 
             # Motoristas online do tipo certo
             drivers = (
@@ -307,8 +320,8 @@ def create_rider_tools(supabase: Client, workspace_id: str, lead_id: str) -> dic
                     logger.warning("Falha ao acionar despacho (%s)", type(exc).__name__)
                     dispatch_msg = "⚠️ Falha ao acionar despacho"
 
-            pix_msg = ""
-            if payment_method == "pix" and price:
+            pix_msg = "\n⚠️ Não foi possível gerar o Pix da corrida." if payment_method == "pix" else ""
+            if payment_method == "pix" and supabase_url and service_key:
                 try:
                     with httpx.Client(timeout=45.0) as client:
                         resp = client.post(
@@ -323,7 +336,7 @@ def create_rider_tools(supabase: Client, workspace_id: str, lead_id: str) -> dic
                                 "lead_id": lead_id,
                                 "amount": price,
                                 "description": f"Corrida {origin[:40]} → {destination[:40]}",
-                                "due_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                                "due_date": datetime.now(CALENDAR_TZ).date().isoformat(),
                                 "payment_method": "pix",
                                 "source": "agent",
                                 "send_now": True,
@@ -341,14 +354,12 @@ def create_rider_tools(supabase: Client, workspace_id: str, lead_id: str) -> dic
                                 pix_msg = f"\nLink de pagamento: {inv['payment_url']}"
                 except Exception as exc:
                     logger.warning("Falha ao gerar Pix da corrida (%s)", type(exc).__name__)
-                    pix_msg = "\n⚠️ Falha ao gerar Pix"
 
-            price_line = f"Valor: R$ {price:.2f}\n" if price else ""
             return (
                 f"🚗 Corrida solicitada!\n"
                 f"Origem: {origin}\n"
                 f"Destino: {destination}\n"
-                f"{price_line}"
+                f"Valor: R$ {price:.2f}\n"
                 f"{dispatch_msg}\n"
                 f"Avise o passageiro que confirmaremos assim que um motorista aceitar."
                 f"{pix_msg}"
