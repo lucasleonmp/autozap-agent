@@ -10,13 +10,20 @@ Três camadas de memória:
 3. Perfil Semântico (longo prazo): Fatos persistentes sobre o lead
 """
 
+import asyncio
+import json
 import logging
+from collections import Counter
 from datetime import datetime, timezone
+from weakref import WeakValueDictionary
 from supabase import Client
 from langchain_core.messages import HumanMessage, AIMessage
 
 
 logger = logging.getLogger(__name__)
+_turn_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
+SYNC_PAGE_SIZE = 30
+MAX_SYNC_MESSAGES = 50
 
 
 class MemoryManager:
@@ -24,6 +31,11 @@ class MemoryManager:
 
     def __init__(self, supabase: Client):
         self.supabase = supabase
+
+    @staticmethod
+    def turn_lock(workspace_id: str, lead_id: str) -> asyncio.Lock:
+        # Shared by all agent instances in the worker, including different model configs.
+        return _turn_locks.setdefault((workspace_id, lead_id), asyncio.Lock())
 
     async def load(self, lead_id: str, workspace_id: str) -> dict:
         """Carrega todas as camadas de memória de um lead."""
@@ -67,57 +79,73 @@ class MemoryManager:
             "active_agent_id": data.get("active_agent_id"),
         }
 
-    async def sync_missed_messages(self, lead_id: str, workspace_id: str, memory: dict) -> dict:
-        """
-        Sincroniza mensagens que aconteceram durante períodos de pausa/hands-on.
-        Busca na tabela 'messages' tudo que ocorreu APÓS last_interaction do chat_memory.
-        Retorna o memory atualizado com as mensagens faltantes injetadas.
-        """
+    async def sync_missed_messages(
+        self, lead_id: str, workspace_id: str, memory: dict, message: str | None = None,
+    ) -> dict:
+        """Sincroniza as mensagens recentes que ficaram fora da memória."""
         last_interaction = memory.get("last_interaction")
         if not last_interaction:
-            # Memória nova, sem histórico — nada para sincronizar
             return memory
 
+        history = memory.get("history") or []
+        previous_replies: Counter[str] = Counter()
+        for item in reversed(history):
+            if item.get("role") != "assistant":
+                break
+            content = item.get("content")
+            if isinstance(content, str):
+                previous_replies[content] += 1
+
+        missed = []
+        cursor = None
+        sync_limit = MAX_SYNC_MESSAGES + 1 + previous_replies.total()
         try:
-            result = (
-                self.supabase.table("messages")
-                .select("content, direction, created_at")
-                .eq("workspace_id", workspace_id)
-                .eq("lead_id", lead_id)
-                .gt("created_at", last_interaction)
-                .in_("direction", ["inbound", "outbound", "outbound_manual"])
-                .order("created_at", desc=False)
-                .limit(30)
-                .execute()
-            )
-
-            missed = result.data or []
-            if not missed:
-                return memory
-
-            # Converter para formato de histórico do chat_memory
-            missed_history = []
-            for msg in missed:
-                content = msg.get("content", "")
-                if not content or not content.strip():
-                    continue
-                role = "user" if msg.get("direction") == "inbound" else "assistant"
-                missed_history.append({"role": role, "content": content})
-
-            if missed_history:
-                history = list(memory.get("history", []))
-                history.extend(missed_history)
-                memory["history"] = history
-                print(f"[Memory] 🔄 Synced {len(missed_history)} missed messages for lead {lead_id[:8]}...")
-
+            while len(missed) < sync_limit:
+                query = (
+                    self.supabase.table("messages")
+                    .select("id, content, direction, created_at")
+                    .eq("workspace_id", workspace_id)
+                    .eq("lead_id", lead_id)
+                    .gt("created_at", last_interaction)
+                    .in_("direction", ["inbound", "outbound", "outbound_manual"])
+                    .order("created_at", desc=True)
+                    .order("id", desc=True)
+                    .limit(SYNC_PAGE_SIZE)
+                )
+                if cursor:
+                    timestamp, row_id = cursor
+                    query = query.or_(
+                        f"created_at.lt.{timestamp},and(created_at.eq.{timestamp},id.lt.{row_id})"
+                    )
+                rows = query.execute().data or []
+                for row in rows:
+                    content = row.get("content")
+                    if isinstance(content, str) and content.strip():
+                        missed.append((row["direction"], content))
+                if len(rows) < SYNC_PAGE_SIZE:
+                    break
+                cursor = (rows[-1]["created_at"], rows[-1]["id"])
         except Exception as exc:
             logger.warning("Falha ao sincronizar mensagens (%s)", type(exc).__name__)
+            return memory
 
-        return memory
+        missed.reverse()
+        if missed and missed[-1] == ("inbound", message):
+            missed.pop()  # The current turn is appended separately.
+
+        # The outbound provider can persist the previous reply after last_interaction.
+        synced = []
+        for direction, content in missed:
+            if direction == "outbound" and previous_replies[content] > 0:
+                previous_replies[content] -= 1
+                continue
+            role = "user" if direction == "inbound" else "assistant"
+            synced.append({"role": role, "content": content})
+        synced = synced[-MAX_SYNC_MESSAGES:]
+        return {**memory, "history": [*history, *synced], "synced_messages": synced}
 
     async def save(
         self,
-        memory_id: str | None,
         lead_id: str,
         workspace_id: str,
         new_messages: list[dict],
@@ -125,24 +153,45 @@ class MemoryManager:
         chat_id: str | None = None,
         llm=None,
     ):
-        """Salva memória atualizada com compressão inteligente."""
-        history = list(current_memory.get("history", []))
-        history.extend(new_messages)
+        """Acrescenta o turno à memória mais recente, sob a trava do lead."""
+        message = new_messages[0]["content"] if new_messages else None
+        latest = await self.load(lead_id, workspace_id)
 
-        summary = current_memory.get("summary")
-        lead_profile = current_memory.get("lead_profile", {})
+        async def append_to(memory):
+            missed = current_memory.get("synced_messages", [])
+            prior_history = current_memory.get("history") or []
+            if missed:
+                prior_history = prior_history[:-len(missed)]
+            if (
+                memory["last_interaction"] != current_memory.get("last_interaction")
+                or (memory.get("history") or []) != prior_history
+            ):
+                synced = await self.sync_missed_messages(lead_id, workspace_id, memory, message)
+                missed = synced.get("synced_messages", [])
+            return [*(memory.get("history") or []), *missed, *new_messages]
 
-        # --- Compressão: Se > 20 mensagens, comprimir as mais antigas ---
+        history = await append_to(latest)
+        summary = latest.get("summary")
+        lead_profile = latest.get("lead_profile") or {}
+
         if len(history) > 20 and llm:
-            oldest = history[:10]
-            recent = history[10:]
+            try:
+                compressed = await self._compress_history(history[:10], summary, llm)
+                new_facts = await self._extract_lead_facts(history[:10], lead_profile, llm)
+            except Exception as exc:
+                logger.warning("Falha ao comprimir memória (%s)", type(exc).__name__)
+            else:
+                summary = compressed
+                lead_profile = {**lead_profile, **new_facts}
+                history = history[10:]
 
-            summary = await self._compress_history(oldest, summary, llm)
-            # Extrair fatos do lead das mensagens mais antigas
-            new_facts = await self._extract_lead_facts(oldest, lead_profile, llm)
-            lead_profile.update(new_facts)
-
-            history = recent
+            # The model calls can yield while other writers update the same row.
+            refreshed = await self.load(lead_id, workspace_id)
+            if refreshed != latest:
+                latest = refreshed
+                history = await append_to(latest)
+                summary = latest.get("summary")
+                lead_profile = latest.get("lead_profile") or {}
 
         update_data = {
             "conversation_history": history,
@@ -151,11 +200,12 @@ class MemoryManager:
             "last_interaction": datetime.now(timezone.utc).isoformat(),
         }
 
-        if memory_id:
+        if latest["id"]:
             (
                 self.supabase.table("chat_memory").update(update_data)
-                .eq("id", memory_id)
+                .eq("id", latest["id"])
                 .eq("workspace_id", workspace_id)
+                .eq("lead_id", lead_id)
                 .execute()
             )
         else:
@@ -185,6 +235,8 @@ Instruções:
 - Retorne APENAS o texto do resumo."""
 
         response = await llm.ainvoke([HumanMessage(content=prompt)])
+        if not isinstance(response.content, str) or not response.content.strip():
+            raise ValueError("Conversation summary must be non-empty text")
         return response.content
 
     async def _extract_lead_facts(
@@ -217,15 +269,13 @@ Retorne um JSON com APENAS fatos NOVOS ou ATUALIZADOS. Exemplos de campos:
 Se não houver fatos novos, retorne {{}}
 Retorne APENAS o JSON, sem explicações."""
 
-        try:
-            response = await llm.ainvoke([HumanMessage(content=prompt)])
-            import json
-            content = response.content.strip()
-            # Limpa possíveis markdown code blocks
-            content = content.replace("```json", "").replace("```", "").strip()
-            return json.loads(content)
-        except Exception:
-            return {}
+        response = await llm.ainvoke([HumanMessage(content=prompt)])
+        content = response.content.strip()
+        # Limpa possíveis markdown code blocks.
+        facts = json.loads(content.replace("```json", "").replace("```", "").strip())
+        if not isinstance(facts, dict):
+            raise ValueError("Lead facts must be a JSON object")
+        return facts
 
     def format_for_prompt(self, memory: dict) -> str:
         """Formata a memória para inserção no system prompt."""

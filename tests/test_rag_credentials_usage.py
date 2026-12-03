@@ -110,7 +110,7 @@ async def test_process_uses_edge_context_and_direct_fallback_without_openai(monk
     agent.rag_engine = RAGEngine(Supabase(), None)
     agent.memory_manager = MagicMock()
     agent.memory_manager.load = AsyncMock(return_value={"history": []})
-    agent.memory_manager.sync_missed_messages = AsyncMock(side_effect=lambda _lead, _workspace, memory: memory)
+    agent.memory_manager.sync_missed_messages = AsyncMock(side_effect=lambda _lead, _workspace, memory, _message: memory)
     agent.memory_manager.save = AsyncMock()
     agent.memory_manager.get_chat_messages.return_value = []
     with patch("agent.graph.create_tools", return_value=[]), \

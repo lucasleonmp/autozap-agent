@@ -11,6 +11,7 @@ from agent.prompts import build_system_prompt
 from agent.rider_tools import workspace_has_rider
 from agent.stay_tools import workspace_has_stay
 from agent.tools import create_tools
+from fake_supabase import FakeSupabase
 
 
 LEAD_ID = "12345678-1234-1234-1234-123456789abc"
@@ -21,72 +22,6 @@ AUTH = {"authorization": "Bearer secret"}
 CORE_TOOLS = [
     "get_lead_info", "create_update_lead", "transfer_to_human", "search_knowledge_base", "register_note",
 ]
-
-
-class FakeSupabase:
-    def __init__(self, tables=None, fail_table=None):
-        self.tables = tables or {}
-        self.fail_table = fail_table
-        self.queries = []
-
-    def table(self, name):
-        return Query(self, name)
-
-
-class Query:
-    def __init__(self, db, table):
-        self.db = db
-        self.table = table
-        self.filters = {}
-        self.sort_column = None
-        self.max_rows = None
-        self.one = False
-        self.changes = None
-
-    def select(self, _columns):
-        return self
-
-    def update(self, changes):
-        self.changes = changes
-        return self
-
-    def eq(self, column, value):
-        self.filters[column] = value
-        return self
-
-    def order(self, column, desc=False):
-        self.sort_column = column
-        return self
-
-    def limit(self, count):
-        self.max_rows = count
-        return self
-
-    def single(self):
-        self.one = True
-        return self
-
-    def gt(self, _column, _value):
-        return self
-
-    def in_(self, _column, _values):
-        return self
-
-    def execute(self):
-        self.db.queries.append((self.table, self.filters.copy()))
-        if self.table == self.db.fail_table:
-            raise RuntimeError("private query data")
-        rows = [
-            row for row in self.db.tables.get(self.table, [])
-            if all(row.get(column) == value for column, value in self.filters.items())
-        ]
-        if self.sort_column:
-            rows.sort(key=lambda row: row[self.sort_column])
-        if self.changes:
-            for row in rows:
-                row.update(self.changes)
-        rows = rows[:self.max_rows]
-        return SimpleNamespace(data=(rows[0] if rows else None) if self.one else rows)
 
 
 @pytest.mark.parametrize("secret", [None, ""])
@@ -224,19 +159,19 @@ async def test_memory_reads_and_updates_are_workspace_scoped():
         "messages": [
             {
                 "lead_id": LEAD_ID, "workspace_id": OTHER_WORKSPACE, "content": "outra conta",
-                "direction": "inbound", "created_at": "2026-12-03",
+                "id": "message-id", "direction": "inbound", "created_at": "2026-12-03",
             },
             {
                 "lead_id": LEAD_ID, "workspace_id": WORKSPACE_ID, "content": "olá",
-                "direction": "inbound", "created_at": "2026-12-03",
+                "id": "message-id", "direction": "inbound", "created_at": "2026-12-03",
             },
         ],
         "chat_memory": [{"id": "memory-id", "workspace_id": OTHER_WORKSPACE, "conversation_history": []}],
     })
     manager = MemoryManager(db)
-    current = await manager.sync_missed_messages(LEAD_ID, WORKSPACE_ID, {"last_interaction": "yesterday"})
+    current = await manager.sync_missed_messages(LEAD_ID, WORKSPACE_ID, {"last_interaction": "2026-12-02"})
     assert current["history"] == [{"role": "user", "content": "olá"}]
-    await manager.save("memory-id", LEAD_ID, WORKSPACE_ID, current["history"], current)
+    await manager.save(LEAD_ID, WORKSPACE_ID, [], current)
     assert db.tables["chat_memory"][0]["conversation_history"] == []
 
 

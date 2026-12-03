@@ -6,10 +6,12 @@ O cérebro do agente. Orquestra memória, RAG e ferramentas
 em um loop de raciocínio (ReAct pattern).
 """
 
+import logging
 import os
 import re
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.messages import SystemMessage, HumanMessage
 from langchain.agents import AgentExecutor, create_tool_calling_agent
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from supabase import Client, create_client
@@ -20,6 +22,33 @@ from .usage import UsageCallback
 from .tools import create_tools
 from .prompts import build_system_prompt
 from .response_guard import agent_instructs_silence_for_media, should_suppress_ai_response
+
+
+logger = logging.getLogger(__name__)
+WRITE_TOOLS = {
+    "schedule_appointment", "cancel_reschedule", "send_quote", "manage_quote_status",
+    "request_price_change", "send_payment_link", "create_followup_task",
+    "transfer_to_human", "create_update_lead", "register_note",
+    "create_stay_reservation", "manage_stay_reservation", "request_ride", "cancel_ride",
+}
+
+
+class ToolExecutionTracker(BaseCallbackHandler):
+    # A tool can write before raising or timing out, so record its start.
+    run_inline = True
+
+    def __init__(self):
+        self.names: list[str] = []
+        self.may_have_written = False
+
+    def on_tool_start(self, serialized, input_str, *, inputs=None, **kwargs) -> None:
+        name = serialized.get("name")
+        if name:
+            self.names.append(name)
+        if name == "manage_stay_reservation" and (inputs or {}).get("action") == "list":
+            return
+        if name in WRITE_TOOLS:
+            self.may_have_written = True
 
 
 class AutozapAgent:
@@ -86,7 +115,23 @@ class AutozapAgent:
         lead_name: str | None = None,
     ) -> dict:
         """Processa uma mensagem e retorna a resposta do agente."""
+        async with MemoryManager.turn_lock(workspace_id, lead_id):
+            return await self._process_turn(
+                lead_id, workspace_id, message, agent_config, instance_id,
+                chat_id, edge_knowledge_context, lead_name,
+            )
 
+    async def _process_turn(
+        self,
+        lead_id: str,
+        workspace_id: str,
+        message: str,
+        agent_config: dict,
+        instance_id: str | None,
+        chat_id: str | None,
+        edge_knowledge_context: str | None,
+        lead_name: str | None,
+    ) -> dict:
         usage_callback = UsageCallback(self.supabase, workspace_id)
         llm_lite = self.llm_lite.with_config({"callbacks": [usage_callback]})
 
@@ -94,7 +139,7 @@ class AutozapAgent:
         memory = await self.memory_manager.load(lead_id, workspace_id)
 
         # 1b. SINCRONIZAR mensagens perdidas (hands-on / pausa)
-        memory = await self.memory_manager.sync_missed_messages(lead_id, workspace_id, memory)
+        memory = await self.memory_manager.sync_missed_messages(lead_id, workspace_id, memory, message)
 
         # Checar se AI está pausada
         if memory.get("ai_paused"):
@@ -164,20 +209,24 @@ class AutozapAgent:
         chat_history = self.memory_manager.get_chat_messages(memory, limit=20)
 
         # 6. EXECUTAR AGENTE
-        result = None
+        tracker = ToolExecutionTracker()
         try:
             result = await executor.ainvoke({
                 "input": message,
                 "chat_history": chat_history,
-            }, config={"callbacks": [usage_callback]})
+            }, config={"callbacks": [usage_callback, tracker]})
 
             ai_response = result["output"]
+            tools_used = [step[0].tool for step in result.get("intermediate_steps", [])]
         except Exception:
             print("[Agent] Error during execution")
-            # Fallback: chamada direta sem ferramentas
-            ai_response = await self._fallback_response(
-                system_prompt, chat_history, message, usage_callback
-            )
+            tools_used = tracker.names
+            if tracker.may_have_written:
+                ai_response = "Recebi sua solicitação, mas não consegui verificar o resultado agora."
+            else:
+                ai_response = await self._fallback_response(
+                    system_prompt, chat_history, message, usage_callback
+                )
 
         # 7. Converter markdown para WhatsApp
         final_response = self._convert_to_whatsapp(ai_response)
@@ -185,29 +234,32 @@ class AutozapAgent:
         # 7b. Never deliver meta "I'm not replying" or looped garbage
         if should_suppress_ai_response(final_response):
             print("[Agent] Suppressing no_reply/loop response")
-            return {"response": None, "status": "no_reply"}
+            return {"response": None, "status": "no_reply", "tools_used": tools_used}
 
         # 8. SALVAR MEMÓRIA
         new_messages = [
             {"role": "user", "content": message},
             {"role": "assistant", "content": final_response},
         ]
-        await self.memory_manager.save(
-            memory_id=memory.get("id"),
-            lead_id=lead_id,
-            workspace_id=workspace_id,
-            chat_id=chat_id or lead_id,
-            new_messages=new_messages,
-            current_memory=memory,
-            llm=llm_lite,
-        )
+        try:
+            await self.memory_manager.save(
+                lead_id=lead_id,
+                workspace_id=workspace_id,
+                chat_id=chat_id or lead_id,
+                new_messages=new_messages,
+                current_memory=memory,
+                llm=llm_lite,
+            )
+        except Exception as exc:
+            if not tracker.may_have_written:
+                raise
+            # A memory failure must not invite an HTTP retry of completed writes.
+            logger.warning("Falha ao salvar memória após uso de ferramenta (%s)", type(exc).__name__)
 
         return {
             "response": final_response,
             "status": "success",
-            "tools_used": [
-                step[0].tool for step in result.get("intermediate_steps", [])
-            ] if isinstance(result, dict) else [],
+            "tools_used": tools_used,
         }
 
     async def _fallback_response(

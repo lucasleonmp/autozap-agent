@@ -10,7 +10,10 @@ import time
 import logging
 import traceback
 import asyncio
+import hashlib
 import hmac
+import json
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from uuid import UUID
@@ -93,6 +96,7 @@ class ProcessRequest(BaseModel):
     chat_id: str | None = None
     workspace_id: str
     message: str
+    operation_id: str | None = None
     agent_config: dict = {}
     instance_id: str | None = None
     ai_api_key: str | None = None
@@ -105,6 +109,12 @@ class ProcessResponse(BaseModel):
     status: str
     tools_used: list[str] = []
     latency_ms: float = 0
+
+
+PROCESS_RESULT_TTL_SECONDS = 600
+PROCESS_RESULT_LIMIT = 1024
+_running_processes: dict[tuple[str, str, str], tuple[str, asyncio.Task[ProcessResponse]]] = {}
+_process_results: OrderedDict[tuple[str, str, str], tuple[float, str, ProcessResponse]] = OrderedDict()
 
 
 # ─── Agent (lazy) ───
@@ -259,6 +269,50 @@ async def process_message(req: ProcessRequest):
     if lead is None:
         raise HTTPException(status_code=404, detail="lead_not_found")
 
+    if req.operation_id:
+        key = (req.workspace_id, "operation", req.operation_id)
+    else:
+        payload = json.dumps((req.workspace_id, req.lead_id, req.chat_id, req.message))
+        key = (req.workspace_id, "message", hashlib.sha256(payload.encode()).hexdigest())
+
+    now = time.monotonic()
+    while _process_results and next(iter(_process_results.values()))[0] <= now:
+        _process_results.popitem(last=False)
+    cached = _process_results.get(key)
+    if cached is not None:
+        if cached[1] != req.lead_id:
+            raise HTTPException(status_code=409, detail="operation_lead_mismatch")
+        return cached[2]
+
+    running = _running_processes.get(key)
+    if running is not None and not running[1].done():
+        if running[0] != req.lead_id:
+            raise HTTPException(status_code=409, detail="operation_lead_mismatch")
+        task = running[1]
+    else:
+        async def run() -> ProcessResponse:
+            result = await _run_process(req, lead, start)
+            if req.operation_id and result.status in {"success", "ai_paused", "no_reply"}:
+                _process_results[key] = (
+                    time.monotonic() + PROCESS_RESULT_TTL_SECONDS, req.lead_id, result,
+                )
+                if len(_process_results) > PROCESS_RESULT_LIMIT:
+                    _process_results.popitem(last=False)
+            return result
+
+        def forget(finished: asyncio.Task[ProcessResponse]) -> None:
+            if _running_processes.get(key) == (req.lead_id, finished):
+                _running_processes.pop(key)
+            if not finished.cancelled():
+                finished.exception()  # The client may have disconnected.
+
+        task = asyncio.create_task(run())
+        _running_processes[key] = (req.lead_id, task)
+        task.add_done_callback(forget)
+    return await asyncio.shield(task)
+
+
+async def _run_process(req: ProcessRequest, lead: dict, start: float) -> ProcessResponse:
     try:
         agent_instance = get_agent(req.ai_api_key, req.ai_model)
         result = await agent_instance.process(
