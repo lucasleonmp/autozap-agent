@@ -26,6 +26,8 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from fastapi.responses import Response
 from pydantic import BaseModel
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 # ─── Logging ───
 logging.basicConfig(
@@ -40,7 +42,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(app: FastAPI):
+    app.state.voice_slots = asyncio.Semaphore(2)
     if not os.environ.get("AGENT_SECRET"):
         logger.error("AGENT_SECRET ausente. Rotas protegidas indisponíveis.")
     yield
@@ -76,6 +79,12 @@ class AgentSecretRoute(APIRoute):
 
 app = FastAPI(title="Autozap Agent", version="1.0.0", lifespan=lifespan)
 protected = APIRouter(route_class=AgentSecretRoute)
+
+VOICE_SLOT_WAIT_SECONDS = 0.25
+VOICE_READ_TIMEOUT_SECONDS = 4
+# Also used by ASGI transports that do not run the lifespan.
+app.state.voice_slots = asyncio.Semaphore(2)
+
 
 # ─── Models ───
 class ProcessRequest(BaseModel):
@@ -152,30 +161,89 @@ async def health():
     return {"status": "ok", "service": "autozap-agent", "version": "1.0.0"}
 
 
+class VoiceUploadTooLarge(MultiPartException):
+    pass
+
+
+async def _voice_chunks(request: Request, max_bytes: int):
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > max_bytes:
+            raise VoiceUploadTooLarge("input exceeds 16 MB")
+        yield chunk
+
+
+async def _read_voice(request: Request, max_bytes: int):
+    mime_type = request.headers.get("content-type")
+    chunks = _voice_chunks(request, max_bytes)
+    if not (mime_type or "").lower().startswith("multipart/form-data"):
+        return b"".join([chunk async for chunk in chunks]), mime_type
+
+    # Enforce the byte cap before passing each chunk to the multipart parser.
+    form = await MultiPartParser(request.headers, chunks).parse()
+    try:
+        upload = form.get("file")
+        if isinstance(upload, UploadFile):
+            declared_mime = form.get("mime_type")
+            if not isinstance(declared_mime, str):
+                declared_mime = None
+            return await upload.read(), upload.content_type or declared_mime or mime_type
+        return b"", mime_type
+    finally:
+        await form.close()
+
+
 @protected.post("/transcode/voice")
 async def transcode_voice_route(request: Request):
-    from agent.voice_transcode import VoiceTranscodeError, transcode_voice
+    from agent.voice_transcode import MAX_INPUT_BYTES, VoiceTranscodeError, transcode_voice
 
-    content_type = (request.headers.get("content-type") or "").lower()
-    mime_type = request.headers.get("content-type")
-    if content_type.startswith("multipart/form-data"):
-        form = await request.form()
-        upload = form.get("file")
-        if hasattr(upload, "read"):
-            raw = await upload.read()
-            mime_type = getattr(upload, "content_type", None) or form.get("mime_type") or mime_type
-        else:
-            raw = b""
-    else:
-        raw = await request.body()
+    def voice_error(status_code: int, message: str):
+        return HTTPException(
+            status_code=status_code,
+            detail={"code": "AZ4_VOICE_TRANSCODE_FAILED", "message": message},
+        )
+
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isascii() and content_length.isdecimal():
+        size = content_length.lstrip("0") or "0"
+        if len(size) > len(str(MAX_INPUT_BYTES)) or int(size) > MAX_INPUT_BYTES:
+            raise voice_error(413, "input exceeds 16 MB")
+
+    slots = request.app.state.voice_slots
+
+    def release_slot(task: asyncio.Task):
+        slots.release()
+        if not task.cancelled():
+            task.exception()
 
     try:
-        output = await asyncio.to_thread(transcode_voice, raw, mime_type)
+        await asyncio.wait_for(slots.acquire(), timeout=VOICE_SLOT_WAIT_SECONDS)
+    except TimeoutError:
+        raise voice_error(503, "encoder busy") from None
+
+    encoding = None
+    try:
+        async with asyncio.timeout(VOICE_READ_TIMEOUT_SECONDS):
+            raw, mime_type = await _read_voice(request, MAX_INPUT_BYTES)
+        encoding = asyncio.create_task(asyncio.to_thread(transcode_voice, raw, mime_type))
+        # A cancelled request must keep its slot until the encoder thread exits.
+        encoding.add_done_callback(release_slot)
+        output = await asyncio.shield(encoding)
+    except VoiceUploadTooLarge:
+        raise voice_error(413, "input exceeds 16 MB") from None
+    except MultiPartException:
+        raise voice_error(400, "invalid multipart upload") from None
+    except TimeoutError:
+        raise voice_error(408, "upload timeout") from None
     except VoiceTranscodeError as exc:
         raise HTTPException(
             status_code=422,
             detail={"code": exc.code, "message": str(exc)},
         ) from exc
+    finally:
+        if encoding is None:
+            slots.release()
     return Response(content=output, media_type="audio/ogg")
 
 
