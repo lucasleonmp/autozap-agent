@@ -9,11 +9,36 @@ Melhorias implementadas:
 4. Formatação categorizada para o prompt
 """
 
+import asyncio
 import json
+import logging
+
 import httpx
 from supabase import Client
 
+from .database import run_sync_db
 from .usage import record_usage
+
+
+logger = logging.getLogger(__name__)
+RERANK_TIMEOUT_SECONDS = 2.5
+EMBEDDING_TIMEOUT_SECONDS = 2.0
+CONTEXT_BUDGET = 6000
+_embedding_client: httpx.AsyncClient | None = None
+
+
+def _get_embedding_client() -> httpx.AsyncClient:
+    global _embedding_client
+    if _embedding_client is None:
+        _embedding_client = httpx.AsyncClient(timeout=EMBEDDING_TIMEOUT_SECONDS)
+    return _embedding_client
+
+
+async def close_embedding_client() -> None:
+    global _embedding_client
+    if _embedding_client is not None:
+        client, _embedding_client = _embedding_client, None
+        await client.aclose()
 
 
 class RAGEngine:
@@ -35,32 +60,30 @@ class RAGEngine:
     ) -> str:
         """Busca híbrida na knowledge base: vetor + full-text + reranking."""
         try:
-            # 1. Busca vetorial (semantic)
-            vector_results = await self._vector_search(
-                workspace_id, query, agent_id, top_k, threshold
-            )
-
-            # 2. Busca full-text (keyword)
-            fulltext_results = await self._fulltext_search(
-                workspace_id, query, agent_id, top_k
+            vector_results, fulltext_results = await asyncio.gather(
+                self._vector_search(workspace_id, query, agent_id, top_k, threshold),
+                self._fulltext_search(workspace_id, query, agent_id, top_k),
             )
 
             # 3. Merge com Reciprocal Rank Fusion (RRF)
             merged = self._reciprocal_rank_fusion(vector_results, fulltext_results)
 
             if not merged:
-                print("[RAG] No results from hybrid search")
                 return ""
 
-            print(f"[RAG] Hybrid search: {len(vector_results)} vector + {len(fulltext_results)} fulltext → {len(merged)} merged")
+            logger.debug(
+                "Busca híbrida: %d vetoriais, %d textuais, %d combinados",
+                len(vector_results), len(fulltext_results), len(merged),
+            )
 
             # 4. Reranking
             top_candidates = merged[:8]
-            if llm and len(top_candidates) > 1:
+            if llm and len(top_candidates) > 3:
                 try:
-                    reranked = await self._llm_rerank(top_candidates, query, llm)
-                except Exception:
-                    print("[RAG] LLM rerank failed, using keyword fallback")
+                    async with asyncio.timeout(RERANK_TIMEOUT_SECONDS):
+                        reranked = await self._llm_rerank(top_candidates, query, llm)
+                except Exception as exc:
+                    logger.warning("Falha ao reordenar via Gemini (%s)", type(exc).__name__)
                     reranked = self._keyword_rerank(top_candidates, query)
             else:
                 reranked = self._keyword_rerank(top_candidates, query)
@@ -68,8 +91,8 @@ class RAGEngine:
             # 5. Formatar top-5 para o prompt
             return self._format_results(reranked[:5])
 
-        except Exception:
-            print("[RAG] Error during search")
+        except Exception as exc:
+            logger.warning("Falha na busca híbrida (%s)", type(exc).__name__)
             return ""
 
     # ═══════════════════════════════════════════
@@ -89,7 +112,7 @@ class RAGEngine:
             return []
         try:
             embedding = await self._generate_embedding(query, workspace_id)
-            result = self.supabase.rpc(
+            rpc = self.supabase.rpc(
                 "match_knowledge_base",
                 {
                     "query_embedding": f"[{','.join(str(e) for e in embedding)}]",
@@ -98,10 +121,11 @@ class RAGEngine:
                     "match_threshold": threshold,
                     "match_count": top_k,
                 },
-            ).execute()
+            )
+            result = await run_sync_db(rpc.execute)
             return result.data or []
-        except Exception:
-            print("[RAG] Vector search error")
+        except Exception as exc:
+            logger.warning("Falha na busca vetorial (%s)", type(exc).__name__)
             return []
 
     async def _fulltext_search(
@@ -113,7 +137,7 @@ class RAGEngine:
     ) -> list[dict]:
         """Busca por palavras-chave via PostgreSQL tsvector."""
         try:
-            result = self.supabase.rpc(
+            rpc = self.supabase.rpc(
                 "fulltext_knowledge_base",
                 {
                     "p_query": query,
@@ -121,10 +145,11 @@ class RAGEngine:
                     "p_agent_id": agent_id,
                     "p_limit": limit,
                 },
-            ).execute()
+            )
+            result = await run_sync_db(rpc.execute)
             return result.data or []
-        except Exception:
-            print("[RAG] Full-text search error")
+        except Exception as exc:
+            logger.warning("Falha na busca textual (%s)", type(exc).__name__)
             return []
 
     # ═══════════════════════════════════════════
@@ -218,7 +243,7 @@ Retorne APENAS o JSON array de índices, ex: [3, 1, 5, 2, 4]. Nada mais."""
         query_words = set(query.lower().split())
 
         for item in results:
-            content = (item.get("content", "") + " " + item.get("title", "")).lower()
+            content = f"{item.get('content') or ''} {item.get('title') or ''}".lower()
             content_words = set(content.split())
 
             rrf_score = item.get("rrf_score", 0)
@@ -233,27 +258,34 @@ Retorne APENAS o JSON array de índices, ex: [3, 1, 5, 2, 4]. Nada mais."""
     # ═══════════════════════════════════════════
 
     def _format_results(self, results: list[dict]) -> str:
-        """Formata resultados por categoria para inserção no prompt."""
-        if not results:
-            return ""
-
-        category_map: dict[str, list[str]] = {}
-
-        for item in results:
-            category = item.get("category", "Geral")
-            if category not in category_map:
-                category_map[category] = []
-            title = item.get("title", "")
-            content = item.get("content", "")
-            category_map[category].append(f"**{title}**: {content}")
-
+        """Mantém a ordem do ranking e limita o último trecho ao espaço disponível."""
         parts = []
-        for category, items in category_map.items():
-            parts.append(f"### {category.upper()}")
-            parts.extend(items)
-            parts.append("")
+        remaining = CONTEXT_BUDGET
+        previous_category = None
+        for item in results:
+            category = item.get("category") or "Geral"
+            prefix = "\n" if parts else ""
+            if category != previous_category:
+                prefix += f"### {category.upper()}\n"
+            title = item.get("title") or ""
+            prefix += f"**{title}**: "
+            content = item.get("content") or ""
+            available = remaining - len(prefix)
+            if available <= 0:
+                break
+            if len(content) > available:
+                fragment = content[:available - 1]
+                if fragment and not fragment[-1].isspace() and not content[available - 1].isspace():
+                    whole_words = fragment.rsplit(maxsplit=1)
+                    if len(whole_words) == 2:
+                        fragment = whole_words[0]
+                parts.append(f"{prefix}{fragment.rstrip()}…")
+                break
+            parts.append(prefix + content)
+            remaining -= len(prefix) + len(content)
+            previous_category = category
 
-        return "\n".join(parts)
+        return "".join(parts)
 
     # ═══════════════════════════════════════════
     # EMBEDDING GENERATION
@@ -263,8 +295,8 @@ Retorne APENAS o JSON array de índices, ex: [3, 1, 5, 2, 4]. Nada mais."""
         """Gera embedding usando OpenAI text-embedding-3-large (1536 dims)."""
         url = "https://api.openai.com/v1/embeddings"
 
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(
+        async with asyncio.timeout(EMBEDDING_TIMEOUT_SECONDS):
+            response = await _get_embedding_client().post(
                 url,
                 headers={
                     "Authorization": f"Bearer {self.openai_api_key}",
@@ -276,9 +308,9 @@ Retorne APENAS o JSON array de índices, ex: [3, 1, 5, 2, 4]. Nada mais."""
                     "input": text[:8000],
                 },
             )
-            response.raise_for_status()
-            data = response.json()
-            usage = data.get("usage", {})
-            if "prompt_tokens" in usage:
-                await record_usage(self.supabase, workspace_id, "openai", "text-embedding-3-large", usage["prompt_tokens"], 0)
-            return data["data"][0]["embedding"]
+        response.raise_for_status()
+        data = response.json()
+        usage = data.get("usage", {})
+        if "prompt_tokens" in usage:
+            await record_usage(self.supabase, workspace_id, "openai", "text-embedding-3-large", usage["prompt_tokens"], 0)
+        return data["data"][0]["embedding"]

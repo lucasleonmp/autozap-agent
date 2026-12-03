@@ -15,7 +15,6 @@ import hmac
 import json
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from functools import lru_cache
 from uuid import UUID
 
 # Load .env for local dev
@@ -31,6 +30,8 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
+
+from agent.database import get_supabase, run_sync_db
 
 # ─── Logging ───
 logging.basicConfig(
@@ -49,7 +50,16 @@ async def lifespan(app: FastAPI):
     app.state.voice_slots = asyncio.Semaphore(2)
     if not os.environ.get("AGENT_SECRET"):
         logger.error("AGENT_SECRET ausente. Rotas protegidas indisponíveis.")
-    yield
+    try:
+        yield
+    finally:
+        from agent.memory import drain_compression_tasks
+        from agent.rag import close_embedding_client
+
+        try:
+            await drain_compression_tasks()
+        finally:
+            await close_embedding_client()
 
 
 def _require_agent_secret(request: Request) -> None:
@@ -118,7 +128,8 @@ _process_results: OrderedDict[tuple[str, str, str], tuple[float, str, ProcessRes
 
 
 # ─── Agent (lazy) ───
-_agents: dict = {}
+AGENT_CACHE_LIMIT = 16
+_agents = OrderedDict()
 _agent_class = None
 
 
@@ -130,13 +141,6 @@ def _get_agent_class():
         _agent_class = AutozapAgent
         logger.info("AutozapAgent imported OK")
     return _agent_class
-
-
-@lru_cache(maxsize=1)
-def get_supabase():
-    from supabase import create_client
-
-    return create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"])
 
 
 def _find_lead(lead_id: str, workspace_id: str) -> dict | None:
@@ -158,10 +162,16 @@ def _find_lead(lead_id: str, workspace_id: str) -> dict | None:
 
 
 def get_agent(ai_api_key=None, ai_model=None):
-    AgentClass = _get_agent_class()
-    key = f"{ai_api_key or 'env'}:{ai_model or 'default'}"
-    if key not in _agents:
-        _agents[key] = AgentClass(ai_api_key=ai_api_key, ai_model=ai_model, supabase=get_supabase())
+    api_key = ai_api_key or os.environ.get("AI_API_KEY", "")
+    model = ai_model or os.environ.get("AI_MODEL", "gemini-2.5-flash")
+    key = hashlib.sha256(json.dumps((api_key, model)).encode()).hexdigest()
+    if key in _agents:
+        _agents.move_to_end(key)
+    else:
+        agent_class = _get_agent_class()
+        _agents[key] = agent_class(ai_api_key=api_key, ai_model=model, supabase=get_supabase())
+        if len(_agents) > AGENT_CACHE_LIMIT:
+            _agents.popitem(last=False)
     return _agents[key]
 
 
@@ -262,7 +272,7 @@ async def transcode_voice_route(request: Request):
 async def process_message(req: ProcessRequest):
     start = time.time()
     try:
-        lead = await asyncio.to_thread(_find_lead, req.lead_id, req.workspace_id)
+        lead = await run_sync_db(_find_lead, req.lead_id, req.workspace_id)
     except Exception as exc:
         _log_process_error(req, exc)
         raise HTTPException(status_code=500, detail="internal_error") from None
