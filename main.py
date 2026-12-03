@@ -80,8 +80,9 @@ class AgentSecretRoute(APIRoute):
 app = FastAPI(title="Autozap Agent", version="1.0.0", lifespan=lifespan)
 protected = APIRouter(route_class=AgentSecretRoute)
 
+# Worst case: 0.25 s slot wait + 3 s upload + 2 s probe + 10 s encode + 2 s post-probe = 17.25 s.
 VOICE_SLOT_WAIT_SECONDS = 0.25
-VOICE_READ_TIMEOUT_SECONDS = 4
+VOICE_READ_TIMEOUT_SECONDS = 3
 # Also used by ASGI transports that do not run the lifespan.
 app.state.voice_slots = asyncio.Semaphore(2)
 
@@ -259,21 +260,17 @@ async def process_message(req: ProcessRequest):
         raise HTTPException(status_code=404, detail="lead_not_found")
 
     try:
-        from langsmith import tracing_context
-
-        # Traces capture prompts and tool data even when the executor is quiet.
-        with tracing_context(enabled=False):
-            agent_instance = get_agent(req.ai_api_key, req.ai_model)
-            result = await agent_instance.process(
-                lead_id=req.lead_id,
-                chat_id=req.chat_id,
-                workspace_id=req.workspace_id,
-                message=req.message,
-                agent_config=req.agent_config,
-                instance_id=req.instance_id,
-                edge_knowledge_context=req.knowledge_context,
-                lead_name=lead.get("name"),
-            )
+        agent_instance = get_agent(req.ai_api_key, req.ai_model)
+        result = await agent_instance.process(
+            lead_id=req.lead_id,
+            chat_id=req.chat_id,
+            workspace_id=req.workspace_id,
+            message=req.message,
+            agent_config=req.agent_config,
+            instance_id=req.instance_id,
+            edge_knowledge_context=req.knowledge_context,
+            lead_name=lead.get("name"),
+        )
         ms = (time.time() - start) * 1000
         logger.info("lead=%r %.0fms", req.lead_id[:8], ms)
         return ProcessResponse(
