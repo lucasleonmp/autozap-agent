@@ -10,12 +10,14 @@ Habilitadas apenas quando o workspace tem o add-on Stay ativo
 """
 
 import logging
+import math
 from datetime import datetime, timezone, timedelta, date
 from langchain_core.tools import tool
 from supabase import Client
 import os
 import httpx
 
+from .calendar_time import CALENDAR_TZ
 from .entitlements import workspace_has_addon
 
 logger = logging.getLogger(__name__)
@@ -26,6 +28,11 @@ DEPOSIT_PERCENT = 30
 HOLD_HOURS = 24
 
 ACTIVE_STATUSES = ("pending", "confirmed", "checked_in")
+PIX_UNAVAILABLE = "⚠️ Não foi possível gerar o Pix do sinal. Oriente o hóspede a falar com a hospedagem."
+
+
+class StayValidationError(ValueError):
+    pass
 
 STAY_TOOL_NAMES = (
     "check_stay_availability",
@@ -45,6 +52,17 @@ def _parse_date(value: str) -> date | None:
         return date.fromisoformat(value.strip()[:10])
     except (ValueError, AttributeError):
         return None
+
+
+def _stay_dates(check_in: str, check_out: str, guests: int) -> tuple[date, date]:
+    ci, co = _parse_date(check_in), _parse_date(check_out)
+    if not ci or not co or co <= ci:
+        raise StayValidationError("Datas inválidas. Use YYYY-MM-DD e saída depois da entrada.")
+    if ci < datetime.now(CALENDAR_TZ).date():
+        raise StayValidationError("A data de entrada já passou. Peça datas futuras ao hóspede.")
+    if guests < 1:
+        raise StayValidationError("Informe pelo menos 1 hóspede.")
+    return ci, co
 
 
 def _nightly_rates(unit: dict, overrides: list[dict], check_in: date, check_out: date) -> list[float]:
@@ -81,21 +99,26 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
             if (u.get("stay_properties") or {}).get("active", True)
         ]
 
-    def _unit_is_free(unit_id: str, check_in: date, check_out: date, ignore_reservation_id: str | None = None) -> bool:
-        """Livre = sem reserva ativa nem bloqueio sobrepondo o intervalo [check_in, check_out)."""
-        res = (
-            supabase.table("stay_reservations")
-            .select("id, check_in, check_out, status")
-            .eq("unit_id", unit_id)
+    def _overlapping_stays(query, unit_id: str, check_in: date, check_out: date):
+        return (
+            query.eq("unit_id", unit_id)
             .eq("workspace_id", workspace_id)
-            .in_("status", list(ACTIVE_STATUSES))
             .lt("check_in", check_out.isoformat())
             .gt("check_out", check_in.isoformat())
-            .execute()
         )
-        for r in res.data or []:
-            if ignore_reservation_id and r["id"] == ignore_reservation_id:
-                continue
+
+    def _ignore_expired_holds(query):
+        now = datetime.now(timezone.utc).isoformat()
+        return query.or_(f"status.neq.pending,hold_expires_at.is.null,hold_expires_at.gt.{now}")
+
+    def _unit_is_free(unit_id: str, check_in: date, check_out: date, ignore_reservation_id: str | None = None) -> bool:
+        """Livre = sem reserva ativa nem bloqueio sobrepondo o intervalo [check_in, check_out)."""
+        query = _overlapping_stays(
+            supabase.table("stay_reservations").select("id"), unit_id, check_in, check_out,
+        ).in_("status", list(ACTIVE_STATUSES))
+        if ignore_reservation_id:
+            query = query.neq("id", ignore_reservation_id)
+        if _ignore_expired_holds(query).limit(1).execute().data:
             return False
 
         blocks = (
@@ -122,9 +145,60 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
         )
         return result.data or []
 
+    def _stay_cost(
+        unit: dict, ci: date, co: date, guests: int, ignore_reservation_id: str | None = None,
+    ) -> tuple[float, float]:
+        capacity = int(unit.get("capacity") or 1)
+        if capacity < guests:
+            raise StayValidationError(f"A unidade {unit['name']} comporta até {capacity} hóspede(s).")
+        if not _unit_is_free(unit["id"], ci, co, ignore_reservation_id):
+            raise StayValidationError(f"A unidade {unit['name']} não está disponível nesse período.")
+
+        overrides = _overrides_for_unit(unit["id"], ci, co)
+        min_nights = max(
+            int(unit.get("min_nights") or 1),
+            *(int(ov.get("min_nights") or 1) for ov in overrides),
+            1,
+        )
+        if (co - ci).days < min_nights:
+            raise StayValidationError(f"A unidade {unit['name']} exige um mínimo de {min_nights} noites.")
+
+        rates = _nightly_rates(unit, overrides, ci, co)
+        total = round(sum(rates), 2)
+        deposit = round(total * DEPOSIT_PERCENT / 100, 2)
+        average = round(total / (co - ci).days, 2)
+        if not all(math.isfinite(amount) and amount > 0 for amount in (*rates, total, deposit, average)):
+            raise StayValidationError(f"O valor da estadia em {unit['name']} é inválido. Consulte a hospedagem.")
+        return total, deposit
+
+    def _release_expired_holds(unit_id: str, ci: date, co: date):
+        # The DB overlap constraint still treats expired pending rows as active
+        # until their status changes. Apply the same transition as stay-cron.
+        update = supabase.table("stay_reservations").update({
+            "status": "expired",
+            "deposit_status": "expired",
+        })
+        expired = (
+            _overlapping_stays(update, unit_id, ci, co)
+            .eq("status", "pending")
+            .lte("hold_expires_at", datetime.now(timezone.utc).isoformat())
+            .execute()
+        )
+        payment_ids = [row["payment_id"] for row in (expired.data or []) if row.get("payment_id")]
+        if payment_ids:
+            (
+                supabase.table("invoices").update({"status": "canceled"})
+                .eq("workspace_id", workspace_id)
+                .in_("id", payment_ids)
+                .in_("status", ["pending", "sent", "overdue"])
+                .execute()
+            )
+
     def _find_unit_by_name(unit_name: str) -> dict | None:
         units = _active_units()
         needle = unit_name.strip().lower()
+        if not needle:
+            return None
         for u in units:
             if u["name"].strip().lower() == needle:
                 return u
@@ -145,14 +219,7 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
             guests: Número de hóspedes (padrão: 1)
         """
         try:
-            ci, co = _parse_date(check_in), _parse_date(check_out)
-            if not ci or not co:
-                return "[ERRO] Datas inválidas. Use o formato YYYY-MM-DD (ex: 2026-08-15)."
-            if co <= ci:
-                return "[ERRO] A data de saída deve ser depois da data de entrada."
-            if ci < date.today():
-                return "[ERRO] A data de entrada já passou. Peça datas futuras ao hóspede."
-
+            ci, co = _stay_dates(check_in, check_out, guests)
             nights = (co - ci).days
             units = _active_units()
             if not units:
@@ -160,22 +227,10 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
 
             available = []
             for u in units:
-                if int(u.get("capacity") or 1) < guests:
+                try:
+                    total, _ = _stay_cost(u, ci, co, guests)
+                except StayValidationError:
                     continue
-                if not _unit_is_free(u["id"], ci, co):
-                    continue
-                overrides = _overrides_for_unit(u["id"], ci, co)
-                min_nights = max(
-                    int(u.get("min_nights") or 1),
-                    max([int(ov["min_nights"]) for ov in overrides if ov.get("min_nights")] or [1]),
-                )
-                if nights < min_nights:
-                    available.append(
-                        f"- {u['name']}: exige mínimo de {min_nights} noites (período pedido: {nights})"
-                    )
-                    continue
-                rates = _nightly_rates(u, overrides, ci, co)
-                total = round(sum(rates), 2)
                 prop = u.get("stay_properties") or {}
                 line = (
                     f"- {u['name']} | até {u.get('capacity', 1)} hóspedes | "
@@ -198,6 +253,8 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                 f"Disponibilidade de {ci.strftime('%d/%m/%Y')} a {co.strftime('%d/%m/%Y')} "
                 f"({nights} noite(s), {guests} hóspede(s)):\n" + "\n".join(available)
             )
+        except StayValidationError as exc:
+            return str(exc)
         except Exception as exc:
             logger.warning("check_stay_availability: falha de operação (%s)", type(exc).__name__)
             return "Erro ao consultar disponibilidade"
@@ -215,26 +272,15 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
             guests: Número de hóspedes
         """
         try:
-            ci, co = _parse_date(check_in), _parse_date(check_out)
-            if not ci or not co or co <= ci:
-                return "[ERRO] Datas inválidas. Use o formato YYYY-MM-DD e saída depois da entrada."
+            ci, co = _stay_dates(check_in, check_out, guests)
 
             unit = _find_unit_by_name(unit_name)
             if not unit:
                 return f"Unidade '{unit_name}' não encontrada. Use check_stay_availability para listar as unidades."
 
-            if int(unit.get("capacity") or 1) < guests:
-                return f"A unidade {unit['name']} comporta até {unit.get('capacity', 1)} hóspede(s) — não atende {guests}."
-
-            if not _unit_is_free(unit["id"], ci, co):
-                return f"A unidade {unit['name']} NÃO está disponível nesse período. Verifique outras datas ou unidades."
-
+            total, deposit = _stay_cost(unit, ci, co, guests)
             nights = (co - ci).days
-            overrides = _overrides_for_unit(unit["id"], ci, co)
-            rates = _nightly_rates(unit, overrides, ci, co)
-            total = round(sum(rates), 2)
-            deposit = round(total * DEPOSIT_PERCENT / 100, 2)
-            avg = round(total / nights, 2) if nights else 0
+            avg = round(total / nights, 2)
 
             prop = unit.get("stay_properties") or {}
             lines = [
@@ -250,6 +296,8 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                 lines.append(f"Políticas: {prop['policies'][:200]}")
             lines.append("Se o hóspede aprovar, use create_stay_reservation para reservar e enviar o Pix do sinal.")
             return "\n".join(lines)
+        except StayValidationError as exc:
+            return str(exc)
         except Exception as exc:
             logger.warning("quote_stay: falha de operação (%s)", type(exc).__name__)
             return "Erro ao cotar estadia"
@@ -269,9 +317,7 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
             notes: Observações (horário de chegada, pedidos especiais)
         """
         try:
-            ci, co = _parse_date(check_in), _parse_date(check_out)
-            if not ci or not co or co <= ci:
-                return "[ERRO] Datas inválidas. Use o formato YYYY-MM-DD e saída depois da entrada."
+            ci, co = _stay_dates(check_in, check_out, guests)
             if not guest_name.strip():
                 return "[ERRO] Informe o nome do hóspede antes de reservar."
 
@@ -279,15 +325,9 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
             if not unit:
                 return f"Unidade '{unit_name}' não encontrada."
 
-            if not _unit_is_free(unit["id"], ci, co):
-                return f"A unidade {unit['name']} acabou de ficar indisponível nesse período. Ofereça alternativas."
-
+            total, deposit = _stay_cost(unit, ci, co, guests)
             nights = (co - ci).days
-            overrides = _overrides_for_unit(unit["id"], ci, co)
-            rates = _nightly_rates(unit, overrides, ci, co)
-            total = round(sum(rates), 2)
-            deposit = round(total * DEPOSIT_PERCENT / 100, 2)
-            avg = round(total / nights, 2) if nights else 0
+            avg = round(total / nights, 2)
 
             lead_phone = None
             try:
@@ -296,6 +336,7 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
             except Exception:
                 pass
 
+            _release_expired_holds(unit["id"], ci, co)
             hold_expires = datetime.now(timezone.utc) + timedelta(hours=HOLD_HOURS)
             insert = (
                 supabase.table("stay_reservations")
@@ -325,7 +366,7 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                 return "[ERRO] Não foi possível criar a reserva. Tente novamente."
 
             # ── Sinal via Pix (tenant-payments, mesmo fluxo do send_payment_link) ──
-            payment_msg = ""
+            payment_msg = PIX_UNAVAILABLE
             supabase_url = os.environ.get("SUPABASE_URL", "").rstrip("/")
             service_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
             description = (
@@ -347,7 +388,7 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                                 "lead_id": lead_id,
                                 "amount": deposit,
                                 "description": description,
-                                "due_date": hold_expires.strftime("%Y-%m-%d"),
+                                "due_date": hold_expires.astimezone(CALENDAR_TZ).date().isoformat(),
                                 "payment_method": "pix",
                                 "source": "agent",
                                 "send_now": True,
@@ -363,16 +404,8 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                                 payment_msg = f"Link de pagamento do sinal: {inv['payment_url']}"
                             elif inv.get("pix_code"):
                                 payment_msg = f"PIX Copia e Cola do sinal: {inv['pix_code']}"
-                            else:
-                                payment_msg = "Cobrança do sinal registrada e enviada ao hóspede."
-                        else:
-                            payment_msg = (
-                                "⚠️ Não foi possível gerar o Pix automaticamente. "
-                                "Peça ao administrador para verificar o gateway de pagamento."
-                            )
                 except Exception as exc:
                     logger.warning("Falha ao gerar cobrança do sinal (%s)", type(exc).__name__)
-                    payment_msg = "⚠️ Falha ao gerar cobrança do sinal"
 
             return (
                 f"✅ Reserva criada (aguardando sinal)!\n"
@@ -384,6 +417,8 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                 f"A unidade fica reservada por {HOLD_HOURS}h aguardando o pagamento do sinal. "
                 f"Após a confirmação do Pix a reserva é confirmada automaticamente."
             )
+        except StayValidationError as exc:
+            return str(exc)
         except Exception as exc:
             logger.warning("create_stay_reservation: falha de operação (%s)", type(exc).__name__)
             return "Erro ao criar reserva"
@@ -399,17 +434,16 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
             new_check_out: Nova data de saída (YYYY-MM-DD, apenas para reschedule)
         """
         try:
-            result = (
+            query = (
                 supabase.table("stay_reservations")
                 .select("id, check_in, check_out, guests, total_amount, deposit_amount, deposit_status, status, unit_id, stay_units(name)")
                 .eq("workspace_id", workspace_id)
                 .eq("stay_units.workspace_id", workspace_id)
                 .eq("lead_id", lead_id)
-                .in_("status", ["pending", "confirmed", "checked_in"])
+                .in_("status", list(ACTIVE_STATUSES))
                 .order("check_in", desc=False)
-                .limit(5)
-                .execute()
             )
+            result = _ignore_expired_holds(query).limit(5).execute()
             reservations = result.data or []
             if not reservations:
                 return "Este hóspede não tem reservas ativas."
@@ -448,31 +482,31 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                 )
 
             if action == "reschedule":
-                ci, co = _parse_date(new_check_in), _parse_date(new_check_out)
-                if not ci or not co or co <= ci:
-                    return "[ERRO] Informe as novas datas no formato YYYY-MM-DD (saída depois da entrada)."
-                if not _unit_is_free(target["unit_id"], ci, co, ignore_reservation_id=target["id"]):
-                    return f"A unidade {unit_name} não está livre no novo período. Ofereça outras datas."
+                guests = target["guests"]
+                ci, co = _stay_dates(new_check_in, new_check_out, guests)
+                unit = next((u for u in _active_units() if u["id"] == target["unit_id"]), None)
+                if not unit:
+                    return f"A unidade {unit_name} não está disponível para remarcação."
 
-                unit = (
-                    supabase.table("stay_units")
-                    .select("id, name, base_rate, min_nights")
-                    .eq("id", target["unit_id"])
-                    .eq("workspace_id", workspace_id)
-                    .single()
-                    .execute()
-                ).data
-                overrides = _overrides_for_unit(target["unit_id"], ci, co)
-                rates = _nightly_rates(unit, overrides, ci, co)
-                total = round(sum(rates), 2)
+                total, deposit = _stay_cost(unit, ci, co, guests, ignore_reservation_id=target["id"])
                 nights = (co - ci).days
+                _release_expired_holds(unit["id"], ci, co)
 
-                supabase.table("stay_reservations").update({
-                    "check_in": ci.isoformat(),
-                    "check_out": co.isoformat(),
-                    "total_amount": total,
-                    "nightly_rate": round(total / nights, 2) if nights else 0,
-                }).eq("id", target["id"]).eq("workspace_id", workspace_id).execute()
+                updated = (
+                    supabase.table("stay_reservations").update({
+                        "check_in": ci.isoformat(),
+                        "check_out": co.isoformat(),
+                        "total_amount": total,
+                        "nightly_rate": round(total / nights, 2),
+                        "deposit_amount": deposit,
+                    }).eq("id", target["id"])
+                    .eq("workspace_id", workspace_id)
+                    .eq("status", target["status"])
+                    .eq("check_in", target["check_in"])
+                    .eq("check_out", target["check_out"])
+                )
+                if not _ignore_expired_holds(updated).execute().data:
+                    return "A reserva mudou. Consulte o status antes de remarcar."
 
                 return (
                     f"✅ Reserva remarcada!\n"
@@ -482,11 +516,13 @@ def create_stay_tools(supabase: Client, workspace_id: str, lead_id: str) -> dict
                     + (
                         " (o sinal já pago permanece válido)."
                         if target.get("deposit_status") == "paid"
-                        else "."
+                        else f" | Novo sinal: R$ {deposit:.2f}. Confira o valor da cobrança com a hospedagem."
                     )
                 )
 
             return "[ERRO] Ação inválida. Use 'list', 'cancel' ou 'reschedule'."
+        except StayValidationError as exc:
+            return str(exc)
         except Exception as exc:
             logger.warning("manage_stay_reservation: falha de operação (%s)", type(exc).__name__)
             return "Erro ao gerenciar reserva"

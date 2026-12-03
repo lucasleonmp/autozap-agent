@@ -10,10 +10,16 @@ from __future__ import annotations
 
 import re
 
-MEDIA_PLACEHOLDER_RE = re.compile(
-    r"^\[(Imagem|Image|Áudio|Audio|V[íi]deo|Video|Sticker|Figurinha|Documento|Arquivo|Document)[^\]]*\]$",
-    re.IGNORECASE,
-)
+MEDIA_TERMS = {
+    "image": r"imagem|imagens|images?|fotos?|photos?",
+    "audio": r"[áa]udios?",
+    "video": r"v[íi]deos?",
+    "sticker": r"stickers?|figurinhas?",
+    "document": r"documentos?|documents?|arquivos?|files?",
+    "media": r"m[íi]dias?|media",
+}
+MEDIA_TARGET = "|".join(f"(?P<{kind}>{terms})" for kind, terms in MEDIA_TERMS.items())
+MEDIA_PLACEHOLDER_RE = re.compile(rf"^\[(?:{MEDIA_TARGET})\b[^\]]*\]$", re.IGNORECASE)
 
 NO_REPLY_TOKEN_RE = re.compile(r"^\[NO_REPLY\]$", re.IGNORECASE)
 
@@ -25,21 +31,21 @@ SILENCE_META_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
-IGNORE_IMAGE_INSTRUCTION_RE = re.compile(
-    r"n[aã]o\s+respon(der|da|de).{0,40}(a\s+)?(imagem|imagens|foto|fotos)|"
-    r"n[aã]o\s+responder?\s+a\s+imagens|"
-    r"(imagem|imagens|foto|fotos).{0,40}n[aã]o\s+respon|"
-    r"(ignore|ignorar|skip).{0,20}(imagem|image|foto)|"
-    r"do\s+not\s+respond.{0,40}image|"
-    r"never\s+respond.{0,40}image",
-    re.IGNORECASE | re.DOTALL,
+SILENCE_VERB_RE = re.compile(
+    r"\b(?:n[aã]o\s+respon(?:der|da|de)|ignor(?:e|ar)|skip|(?:do\s+not|never)\s+respond)\b",
+    re.IGNORECASE,
 )
-
-IGNORE_MEDIA_INSTRUCTION_RE = re.compile(
-    r"n[aã]o\s+respon(der|da|de).{0,40}(m[íi]dia|media|sticker|figurinha|áudio|audio|v[íi]deo|video)|"
-    r"(ignore|ignorar|skip).{0,20}(m[íi]dia|media)|"
-    r"do\s+not\s+respond.{0,40}media",
-    re.IGNORECASE | re.DOTALL,
+SILENCE_TARGET_RE = re.compile(
+    rf"[^.!?;\n]{{0,40}}?\b(?:{MEDIA_TARGET})\b",
+    re.IGNORECASE,
+)
+SILENCE_LIST_RE = re.compile(
+    rf"\s*(?:[,/]|\be\b|\bou\b|\band\b|\bor\b)\s*(?:{MEDIA_TARGET})\b",
+    re.IGNORECASE,
+)
+SILENCE_REVERSED_RE = re.compile(
+    rf"\b(?:{MEDIA_TARGET})\b(?=[^.!?;\n]*\Z)",
+    re.IGNORECASE,
 )
 
 REPEATED_CHUNK_RE = re.compile(r"^(.{12,160}?)\1{2,}", re.DOTALL)
@@ -55,35 +61,31 @@ def is_media_only_placeholder(content: str | None) -> bool:
     return all(MEDIA_PLACEHOLDER_RE.match(line) for line in lines)
 
 
-def media_kind_from_placeholder(content: str) -> str:
-    sample = content.lower()
-    if re.search(r"imagem|image|foto", sample):
-        return "image"
-    if re.search(r"áudio|audio", sample):
-        return "audio"
-    if re.search(r"v[íi]deo|video", sample):
-        return "video"
-    if re.search(r"sticker|figurinha", sample):
-        return "sticker"
-    if re.search(r"documento|arquivo|document", sample):
-        return "document"
-    return "media"
-
-
 def agent_instructs_silence_for_media(system_prompt: str | None, message_content: str) -> bool:
-    if not system_prompt or not system_prompt.strip():
+    if not system_prompt or not is_media_only_placeholder(message_content):
         return False
-    if not is_media_only_placeholder(message_content):
-        return False
-    kind = media_kind_from_placeholder(message_content)
-    if kind == "image":
-        return bool(
-            IGNORE_IMAGE_INSTRUCTION_RE.search(system_prompt)
-            or IGNORE_MEDIA_INSTRUCTION_RE.search(system_prompt)
-        )
-    return bool(
-        IGNORE_MEDIA_INSTRUCTION_RE.search(system_prompt)
-        or IGNORE_IMAGE_INSTRUCTION_RE.search(system_prompt)
+
+    kinds = set()
+    for verb in SILENCE_VERB_RE.finditer(system_prompt):
+        target = SILENCE_TARGET_RE.match(system_prompt, verb.end())
+        if target is None:
+            # An explicit target after the verb takes precedence over preceding context.
+            start = max(0, verb.start() - 60)
+            kinds.update(
+                match.lastgroup
+                for match in SILENCE_REVERSED_RE.finditer(system_prompt, start, verb.start())
+            )
+            continue
+        kinds.add(target.lastgroup)
+        pos = target.end()
+        while item := SILENCE_LIST_RE.match(system_prompt, pos):
+            kinds.add(item.lastgroup)
+            pos = item.end()
+
+    # A bundled message is silent only if all its media types are covered.
+    return "media" in kinds or all(
+        MEDIA_PLACEHOLDER_RE.match(line.strip()).lastgroup in kinds
+        for line in message_content.splitlines() if line.strip()
     )
 
 
