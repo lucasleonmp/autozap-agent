@@ -105,23 +105,25 @@ async def test_process_uses_edge_context_and_direct_fallback_without_openai(monk
     from agent.graph import AutozapAgent
     agent = AutozapAgent.__new__(AutozapAgent)
     agent.supabase = MagicMock()
-    agent.supabase.table.return_value.select.return_value.eq.return_value.single.return_value.execute.return_value.data = None
     agent.llm = SimpleNamespace(ainvoke=AsyncMock(return_value=SimpleNamespace(content="resposta")))
     agent.llm_lite = MagicMock()
     agent.rag_engine = RAGEngine(Supabase(), None)
     agent.memory_manager = MagicMock()
     agent.memory_manager.load = AsyncMock(return_value={"history": []})
-    agent.memory_manager.sync_missed_messages = AsyncMock(side_effect=lambda _lead, memory: memory)
+    agent.memory_manager.sync_missed_messages = AsyncMock(side_effect=lambda _lead, _workspace, memory: memory)
     agent.memory_manager.save = AsyncMock()
     agent.memory_manager.get_chat_messages.return_value = []
     with patch("agent.graph.create_tools", return_value=[]), \
-         patch("agent.graph.create_tool_calling_agent"), \
+         patch("agent.graph.create_tool_calling_agent") as build_agent, \
          patch("agent.graph.AgentExecutor") as executor, \
-         patch("agent.graph.build_system_prompt", return_value="prompt") as prompt:
+         patch("agent.graph.build_system_prompt", return_value="prompt with {literal braces}") as prompt:
         executor.return_value.ainvoke = AsyncMock(side_effect=RuntimeError("agent failed"))
         result = await agent.process("lead", "workspace", "oi", {"id": "agent"}, edge_knowledge_context="edge KB")
     assert result["response"] == "resposta"
     assert prompt.call_args.kwargs["knowledge_context"] == "edge KB"
+    assert build_agent.call_args.args[2].messages[0].content == "prompt with {literal braces}"
+    assert executor.call_args.kwargs["verbose"] is False
+    agent.supabase.table.assert_not_called()
     assert agent.llm.ainvoke.await_count == 1
     assert agent.memory_manager.save.await_count == 1
 

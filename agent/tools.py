@@ -8,6 +8,7 @@ O agente decide QUANDO usar cada ferramenta baseado no contexto
 da conversa, sem precisar de keyword matching.
 """
 
+import logging
 from datetime import datetime, timezone, timedelta
 from langchain_core.tools import tool
 from supabase import Client
@@ -19,11 +20,14 @@ from .stay_tools import create_stay_tools, workspace_has_stay, STAY_TOOL_NAMES
 from .rider_tools import create_rider_tools, workspace_has_rider, RIDER_TOOL_NAMES
 
 
+logger = logging.getLogger(__name__)
+
+
 def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id: str | None = None, enabled_tools: list[str] | None = None):
     """Cria ferramentas contextualizadas para o agente.
 
     Args:
-        enabled_tools: Lista de nomes de ferramentas habilitadas. Se None, retorna todas.
+        enabled_tools: Ferramentas adicionais às cinco ferramentas essenciais.
         instance_id: ID da instância WhatsApp (para associar agendamentos).
     """
 
@@ -41,6 +45,7 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 supabase.table("leads")
                 .select("name, phone, email, status, score, ai_enabled, metadata, created_at, instagram, linkedin, facebook")
                 .eq("id", lead_id)
+                .eq("workspace_id", workspace_id)
                 .single()
                 .execute()
             )
@@ -74,8 +79,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 lines.append(f"Observações: {meta['notes']}")
 
             return "\n".join(lines)
-        except Exception as e:
-            return f"Erro ao buscar info do lead: {e}"
+        except Exception as exc:
+            logger.warning("get_lead_info: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao buscar info do lead"
 
     @tool
     def create_update_lead(name: str = "", email: str = "", status: str = "", notes: str = "", company: str = "") -> str:
@@ -101,7 +107,7 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
 
             # Handle metadata fields (notes, company)
             if notes or company:
-                current = supabase.table("leads").select("metadata").eq("id", lead_id).single().execute()
+                current = supabase.table("leads").select("metadata").eq("id", lead_id).eq("workspace_id", workspace_id).single().execute()
                 meta = (current.data or {}).get("metadata") or {}
                 if notes:
                     existing_notes = meta.get("notes", "")
@@ -114,7 +120,7 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 return "Nenhum dado para atualizar."
 
             update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
-            supabase.table("leads").update(update_data).eq("id", lead_id).execute()
+            supabase.table("leads").update(update_data).eq("id", lead_id).eq("workspace_id", workspace_id).execute()
 
             updated_fields = [k for k in update_data if k not in ("updated_at", "metadata")]
             if notes:
@@ -123,8 +129,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 updated_fields.append("empresa")
 
             return f"✅ Lead atualizado: {', '.join(updated_fields)}"
-        except Exception as e:
-            return f"Erro ao atualizar lead: {e}"
+        except Exception as exc:
+            logger.warning("create_update_lead: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao atualizar lead"
 
     @tool
     def transfer_to_human(reason: str = "Solicitação do cliente") -> str:
@@ -151,17 +158,18 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                     "ai_paused": True,
                     "pause_reason": f"Transferência: {reason}",
                     "paused_at": datetime.now(timezone.utc).isoformat(),
-                }).eq("id", result.data[0]["id"]).execute()
+                }).eq("id", result.data[0]["id"]).eq("workspace_id", workspace_id).execute()
 
             # Also disable AI on the lead
             supabase.table("leads").update({
                 "ai_enabled": False,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
-            }).eq("id", lead_id).execute()
+            }).eq("id", lead_id).eq("workspace_id", workspace_id).execute()
 
             return f"✅ Conversa transferida para atendimento humano. Motivo: {reason}. A IA foi pausada."
-        except Exception as e:
-            return f"Erro ao transferir: {e}. INFORME AO CLIENTE QUE HOUVE UM ERRO NA TRANSFERÊNCIA."
+        except Exception as exc:
+            logger.warning("transfer_to_human: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao transferir. INFORME AO CLIENTE QUE HOUVE UM ERRO NA TRANSFERÊNCIA."
 
     @tool
     def search_knowledge_base(query: str) -> str:
@@ -196,8 +204,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 )
 
             return f"Base de conhecimento ({len(result.data)} resultado(s)):\n\n" + "\n\n---\n\n".join(items)
-        except Exception as e:
-            return f"Erro ao consultar base de conhecimento: {e}"
+        except Exception as exc:
+            logger.warning("search_knowledge_base: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao consultar base de conhecimento"
 
     @tool
     def register_note(note: str, category: str = "observação") -> str:
@@ -211,7 +220,7 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
         """
         try:
             # Store in lead metadata
-            current = supabase.table("leads").select("metadata").eq("id", lead_id).single().execute()
+            current = supabase.table("leads").select("metadata").eq("id", lead_id).eq("workspace_id", workspace_id).single().execute()
             meta = (current.data or {}).get("metadata") or {}
 
             agent_notes = meta.get("agent_notes", [])
@@ -225,11 +234,12 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
             supabase.table("leads").update({
                 "metadata": meta,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
-            }).eq("id", lead_id).execute()
+            }).eq("id", lead_id).eq("workspace_id", workspace_id).execute()
 
             return f"✅ Nota registrada: [{category}] {note}"
-        except Exception as e:
-            return f"Erro ao registrar nota: {e}"
+        except Exception as exc:
+            logger.warning("register_note: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao registrar nota"
 
     # ─────────────────────────────────────────────
     # OPTIONAL TOOLS (toggleable per agent)
@@ -356,8 +366,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 f"Profissionais disponíveis ({len(professionals)}):\n"
                 + _format_professionals(professionals)
             )
-        except Exception as e:
-            return f"Erro ao listar profissionais: {e}"
+        except Exception as exc:
+            logger.warning("list_professionals: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao listar profissionais"
 
     @tool
     def check_appointments(query: str = "") -> str:
@@ -395,8 +406,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
 
             return f"Agendamentos do cliente:\n" + "\n".join(appointments)
 
-        except Exception as e:
-            return f"Erro ao consultar agendamentos: {e}"
+        except Exception as exc:
+            logger.warning("check_appointments: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao consultar agendamentos"
 
     @tool
     def check_availability(date: str, time: str = "", professional: str = "") -> str:
@@ -513,8 +525,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 f"(duração {duration}min): {', '.join(shown)}{more}"
             )
 
-        except Exception as e:
-            return f"[ERRO] Falha ao verificar disponibilidade: {e}. INFORME AO CLIENTE QUE OCORREU UM ERRO."
+        except Exception as exc:
+            logger.warning("check_availability: falha de operação (%s)", type(exc).__name__)
+            return "[ERRO] Falha ao verificar disponibilidade. INFORME AO CLIENTE QUE OCORREU UM ERRO."
 
     @tool
     def schedule_appointment(date: str, time: str, purpose: str = "Agendamento via WhatsApp", professional: str = "") -> str:
@@ -605,8 +618,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
             who = f" com {prof['name']}" if prof else ""
             return f"✅ Agendamento criado com sucesso: {purpose}{who} em {date} às {clean_time}."
 
-        except Exception as e:
-            return f"[ERRO CRÍTICO] O agendamento FALHOU. Motivo: {e}. NÃO DIGA QUE FOI CONFIRMADO."
+        except Exception as exc:
+            logger.warning("schedule_appointment: falha de operação (%s)", type(exc).__name__)
+            return "[ERRO CRÍTICO] O agendamento FALHOU. NÃO DIGA QUE FOI CONFIRMADO."
 
     @tool
     def cancel_reschedule(action: str, appointment_title: str = "", new_date: str = "", new_time: str = "") -> str:
@@ -650,7 +664,7 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 supabase.table("appointments").update({
                     "status": "cancelled",
                     "updated_at": datetime.now(timezone.utc).isoformat(),
-                }).eq("id", target["id"]).execute()
+                }).eq("id", target["id"]).eq("workspace_id", workspace_id).execute()
 
                 start = datetime.fromisoformat(target["start_time"].replace("Z", "+00:00")) - timedelta(hours=3)
                 return f"✅ Agendamento cancelado: {target['title']} ({start.strftime('%d/%m às %H:%M')})"
@@ -677,14 +691,15 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                     "end_time": new_end.isoformat(),
                     "status": "rescheduled",
                     "updated_at": datetime.now(timezone.utc).isoformat(),
-                }).eq("id", target["id"]).execute()
+                }).eq("id", target["id"]).eq("workspace_id", workspace_id).execute()
 
                 return f"✅ Agendamento reagendado: {target['title']} → {new_date} às {clean_time}"
             else:
                 return "Ação inválida. Use 'cancel' ou 'reschedule'."
 
-        except Exception as e:
-            return f"Erro ao alterar agendamento: {e}"
+        except Exception as exc:
+            logger.warning("cancel_reschedule: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao alterar agendamento"
 
     def _recalc_deal_value() -> None:
         """Recalcula e persiste o deal_value do lead a partir dos quotes ativos."""
@@ -692,6 +707,7 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
             quotes_res = (
                 supabase.table("quotes")
                 .select("estimated_value")
+                .eq("workspace_id", workspace_id)
                 .eq("lead_id", lead_id)
                 .in_("status", ["pending", "negotiating", "accepted"])
                 .execute()
@@ -700,14 +716,14 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
             supabase.table("leads").update({
                 "deal_value": total,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
-            }).eq("id", lead_id).execute()
-        except Exception as e:
-            print(f"[tools] Error recalculating deal_value: {e}")
+            }).eq("id", lead_id).eq("workspace_id", workspace_id).execute()
+        except Exception as exc:
+            logger.warning("_recalc_deal_value: falha de operação (%s)", type(exc).__name__)
 
     def _get_lead_phone() -> str:
         """Busca o telefone do lead para montar o chat_id."""
         try:
-            res = supabase.table("leads").select("phone").eq("id", lead_id).single().execute()
+            res = supabase.table("leads").select("phone").eq("id", lead_id).eq("workspace_id", workspace_id).single().execute()
             return (res.data or {}).get("phone", "")
         except Exception:
             return ""
@@ -741,12 +757,12 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
 
             # Update lead score +10
             try:
-                lead_res = supabase.table("leads").select("score").eq("id", lead_id).single().execute()
+                lead_res = supabase.table("leads").select("score").eq("id", lead_id).eq("workspace_id", workspace_id).single().execute()
                 current_score = (lead_res.data or {}).get("score", 0) or 0
                 supabase.table("leads").update({
                     "score": max(0, current_score + 10),
                     "updated_at": datetime.now(timezone.utc).isoformat(),
-                }).eq("id", lead_id).execute()
+                }).eq("id", lead_id).eq("workspace_id", workspace_id).execute()
             except Exception:
                 pass
 
@@ -760,8 +776,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 f"Valor: {formatted}\n"
                 f"O orçamento foi salvo e pode ser visualizado pelo administrador."
             )
-        except Exception as e:
-            return f"Erro ao criar orçamento: {e}"
+        except Exception as exc:
+            logger.warning("send_quote: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao criar orçamento"
 
     @tool
     def check_lead_quotes() -> str:
@@ -801,8 +818,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 lines.append(f"- {desc[:80]} | {formatted_val} | {status} | {dt}")
 
             return f"Orçamentos do cliente ({len(result.data)}):\n" + "\n".join(lines)
-        except Exception as e:
-            return f"Erro ao buscar orçamentos: {e}"
+        except Exception as exc:
+            logger.warning("check_lead_quotes: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao buscar orçamentos"
 
     @tool
     def manage_quote_status(new_status: str, reason: str = "") -> str:
@@ -841,18 +859,18 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
 
-            supabase.table("quotes").update(update_data).eq("id", quote["id"]).execute()
+            supabase.table("quotes").update(update_data).eq("id", quote["id"]).eq("workspace_id", workspace_id).execute()
 
             # Update lead score
             score_change = -5 if new_status == "rejected" else 0
             if score_change != 0:
                 try:
-                    lead_res = supabase.table("leads").select("score").eq("id", lead_id).single().execute()
+                    lead_res = supabase.table("leads").select("score").eq("id", lead_id).eq("workspace_id", workspace_id).single().execute()
                     current_score = (lead_res.data or {}).get("score", 0) or 0
                     supabase.table("leads").update({
                         "score": max(0, current_score + score_change),
                         "updated_at": datetime.now(timezone.utc).isoformat(),
-                    }).eq("id", lead_id).execute()
+                    }).eq("id", lead_id).eq("workspace_id", workspace_id).execute()
                 except Exception:
                     pass
 
@@ -873,8 +891,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 f"Motivo: {reason or 'N/A'}\n"
                 f"O administrador foi notificado."
             )
-        except Exception as e:
-            return f"Erro ao atualizar status do orçamento: {e}"
+        except Exception as exc:
+            logger.warning("manage_quote_status: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao atualizar status do orçamento"
 
     @tool
     def request_price_change(customer_message: str, requested_value: float = 0) -> str:
@@ -921,7 +940,7 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
             supabase.table("quotes").update({
                 "status": "negotiating",
                 "updated_at": datetime.now(timezone.utc).isoformat(),
-            }).eq("id", quote["id"]).execute()
+            }).eq("id", quote["id"]).eq("workspace_id", workspace_id).execute()
 
             formatted_orig = f"R$ {original_value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
@@ -940,8 +959,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 f"NÃO crie um novo orçamento."
             )
             return msg
-        except Exception as e:
-            return f"Erro ao solicitar revisão de preço: {e}"
+        except Exception as exc:
+            logger.warning("request_price_change: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao solicitar revisão de preço"
 
     @tool
     def query_products(search: str) -> str:
@@ -985,8 +1005,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 items.append(f"📦 {p['title']}\n{p['content'][:300]}")
 
             return f"Produtos encontrados ({len(result.data)}):\n\n" + "\n\n---\n\n".join(items)
-        except Exception as e:
-            return f"Erro ao consultar produtos: {e}"
+        except Exception as exc:
+            logger.warning("query_products: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao consultar produtos"
 
     @tool
     def check_conversation_history(query: str = "") -> str:
@@ -1030,8 +1051,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 history.append(f"[{dt.strftime('%d/%m %H:%M')}] {direction}: {content}")
 
             return f"Histórico ({len(history)} mensagens):\n" + "\n".join(history)
-        except Exception as e:
-            return f"Erro ao buscar histórico: {e}"
+        except Exception as exc:
+            logger.warning("check_conversation_history: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao buscar histórico"
 
     @tool
     def check_order_status(order_reference: str = "") -> str:
@@ -1090,8 +1112,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 return "Nenhuma cobrança correspondente à referência informada."
 
             return "Pedidos/Cobranças do cliente:\n" + "\n".join(orders)
-        except Exception as e:
-            return f"Erro ao consultar pedidos: {e}"
+        except Exception as exc:
+            logger.warning("check_order_status: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao consultar pedidos"
 
     @tool
     def send_payment_link(amount: float, description: str = "Pagamento") -> str:
@@ -1145,9 +1168,8 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                         if not inv.get("payment_url") and not inv.get("pix_code"):
                             parts.append("Cobrança registrada; confirme o envio no WhatsApp.")
                         return "\n".join(parts)
-                    err = data.get("error") or resp.text
                     # fall through to static PIX below
-                    print(f"[send_payment_link] tenant-payments failed: {err}")
+                    logger.warning("Falha em tenant-payments (HTTP %s)", resp.status_code)
 
             # Fallback: static PIX key (legacy)
             pix_config = (
@@ -1186,8 +1208,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 "⚠️ Nenhum gateway de pagamento nem PIX configurado neste workspace.\n"
                 "Peça ao administrador para conectar um meio de pagamento em Configurações → Cobranças."
             )
-        except Exception as e:
-            return f"Erro ao gerar link de pagamento: {e}"
+        except Exception as exc:
+            logger.warning("send_payment_link: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao gerar link de pagamento"
 
     @tool
     def calculate_shipping(zip_code: str = "", product_description: str = "") -> str:
@@ -1226,8 +1249,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 f"Produto: {product_description or 'não especificado'}\n"
                 f"Consulte o administrador para detalhes de frete e envio."
             )
-        except Exception as e:
-            return f"Erro ao calcular frete: {e}"
+        except Exception as exc:
+            logger.warning("calculate_shipping: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao calcular frete"
 
     @tool
     def summarize_conversation() -> str:
@@ -1258,6 +1282,7 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 supabase.table("leads")
                 .select("name, phone, status, score")
                 .eq("id", lead_id)
+                .eq("workspace_id", workspace_id)
                 .single()
                 .execute()
             )
@@ -1289,8 +1314,9 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
             )
 
             return summary
-        except Exception as e:
-            return f"Erro ao gerar resumo: {e}"
+        except Exception as exc:
+            logger.warning("summarize_conversation: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao gerar resumo"
 
     @tool
     def create_followup_task(description: str, days_from_now: int = 1, time: str = "09:00") -> str:
@@ -1340,21 +1366,23 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                 f"Data: {target_date} às {clean_time}\n"
                 f"Tarefa: {description}"
             )
-        except Exception as e:
-            return f"Erro ao criar follow-up: {e}"
+        except Exception as exc:
+            logger.warning("create_followup_task: falha de operação (%s)", type(exc).__name__)
+            return "Erro ao criar follow-up"
 
     # ─────────────────────────────────────────────
     # TOOL REGISTRY
     # ─────────────────────────────────────────────
 
-    all_tools = {
-        # Core (always active)
+    core_tools = {
         "get_lead_info": get_lead_info,
         "create_update_lead": create_update_lead,
         "transfer_to_human": transfer_to_human,
         "search_knowledge_base": search_knowledge_base,
         "register_note": register_note,
-        # Optional (toggleable)
+    }
+    all_tools = {
+        **core_tools,
         "list_professionals": list_professionals,
         "check_appointments": check_appointments,
         "check_availability": check_availability,
@@ -1373,25 +1401,14 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
         "create_followup_task": create_followup_task,
     }
 
-    # Vertical Stay (hospedagem) — habilitadas via enabled_tools quando o
-    # workspace tem o add-on Stay ativo
-    all_tools.update(create_stay_tools(supabase, workspace_id, lead_id))
+    names = dict.fromkeys([*core_tools, *(name for name in enabled_tools or [] if isinstance(name, str))])
+    # Sempre disponibiliza a lista de profissionais para ferramentas de agenda.
+    if any(name in names for name in ("check_availability", "schedule_appointment", "check_appointments")):
+        names["list_professionals"] = None
 
-    # Vertical Rider (mobilidade) — mesma lógica de gating do Stay
-    all_tools.update(create_rider_tools(supabase, workspace_id, lead_id))
+    if names.keys() & STAY_TOOL_NAMES and workspace_has_stay(supabase, workspace_id):
+        all_tools.update(create_stay_tools(supabase, workspace_id, lead_id))
+    if names.keys() & RIDER_TOOL_NAMES and workspace_has_rider(supabase, workspace_id):
+        all_tools.update(create_rider_tools(supabase, workspace_id, lead_id))
 
-    if enabled_tools:
-        names = list(enabled_tools)
-        # Scheduling requires knowing who the professionals are — always pair them.
-        if "list_professionals" not in names and any(
-            n in names for n in ("check_availability", "schedule_appointment", "check_appointments")
-        ):
-            names.append("list_professionals")
-        # Stay vertical requires the add-on (or trial) — backend gate.
-        if any(n in names for n in STAY_TOOL_NAMES) and not workspace_has_stay(supabase, workspace_id):
-            names = [n for n in names if n not in STAY_TOOL_NAMES]
-        # Rider vertical requires the add-on (or trial) — backend gate.
-        if any(n in names for n in RIDER_TOOL_NAMES) and not workspace_has_rider(supabase, workspace_id):
-            names = [n for n in names if n not in RIDER_TOOL_NAMES]
-        return [all_tools[name] for name in names if name in all_tools]
-    return list(all_tools.values())
+    return [all_tools[name] for name in names if name in all_tools]

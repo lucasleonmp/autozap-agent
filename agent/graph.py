@@ -12,7 +12,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from langchain.agents import AgentExecutor, create_tool_calling_agent
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from supabase import create_client
+from supabase import Client, create_client
 
 from .memory import MemoryManager
 from .rag import RAGEngine
@@ -25,10 +25,15 @@ from .response_guard import agent_instructs_silence_for_media, should_suppress_a
 class AutozapAgent:
     """Agente principal do Autozap com memória, RAG e ferramentas."""
 
-    def __init__(self, ai_api_key: str | None = None, ai_model: str | None = None):
-        supabase_url = os.environ["SUPABASE_URL"]
-        supabase_key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
-        self.supabase = create_client(supabase_url, supabase_key)
+    def __init__(
+        self,
+        ai_api_key: str | None = None,
+        ai_model: str | None = None,
+        supabase: Client | None = None,
+    ):
+        if supabase is None:
+            supabase = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"])
+        self.supabase = supabase
 
         # AI keys: request > env var > error
         resolved_key = (ai_api_key or os.environ.get("AI_API_KEY", "")).strip()
@@ -78,6 +83,7 @@ class AutozapAgent:
         instance_id: str | None = None,
         chat_id: str | None = None,
         edge_knowledge_context: str | None = None,
+        lead_name: str | None = None,
     ) -> dict:
         """Processa uma mensagem e retorna a resposta do agente."""
 
@@ -88,7 +94,7 @@ class AutozapAgent:
         memory = await self.memory_manager.load(lead_id, workspace_id)
 
         # 1b. SINCRONIZAR mensagens perdidas (hands-on / pausa)
-        memory = await self.memory_manager.sync_missed_messages(lead_id, memory)
+        memory = await self.memory_manager.sync_missed_messages(lead_id, workspace_id, memory)
 
         # Checar se AI está pausada
         if memory.get("ai_paused"):
@@ -121,37 +127,24 @@ class AutozapAgent:
             print("[Agent] ⚠️ No knowledge context available from either source")
 
         # 3. CONSTRUIR PROMPT DINÂMICO
-        lead_name = None
-        try:
-            lead_result = (
-                self.supabase.table("leads")
-                .select("name")
-                .eq("id", lead_id)
-                .single()
-                .execute()
-            )
-            lead_name = lead_result.data.get("name") if lead_result.data else None
-        except Exception:
-            pass
-
+        tools = create_tools(
+            self.supabase, workspace_id, lead_id,
+            instance_id=instance_id, enabled_tools=agent_config.get("enabled_tools"),
+        )
         memory_context = self.memory_manager.format_for_prompt(memory)
         is_returning = len(memory.get("history", [])) > 0
 
         system_prompt = build_system_prompt(
-            agent_config=agent_config,
+            agent_config={**agent_config, "enabled_tools": [tool.name for tool in tools]},
             memory_context=memory_context,
             knowledge_context=knowledge_context,
             lead_name=lead_name,
             is_returning=is_returning,
         )
 
-        # 4. CRIAR FERRAMENTAS
-        enabled_tools = agent_config.get("enabled_tools", None)
-        tools = create_tools(self.supabase, workspace_id, lead_id, instance_id=instance_id, enabled_tools=enabled_tools)
-
-        # 5. MONTAR AGENTE COM LANGCHAIN
+        # 4. MONTAR AGENTE COM LANGCHAIN
         prompt = ChatPromptTemplate.from_messages([
-            ("system", system_prompt),
+            SystemMessage(content=system_prompt),
             MessagesPlaceholder(variable_name="chat_history"),
             ("human", "{input}"),
             MessagesPlaceholder(variable_name="agent_scratchpad"),
@@ -161,7 +154,7 @@ class AutozapAgent:
         executor = AgentExecutor(
             agent=agent,
             tools=tools,
-            verbose=True,
+            verbose=False,
             max_iterations=5,
             handle_parsing_errors=True,
             return_intermediate_steps=True,
@@ -191,9 +184,7 @@ class AutozapAgent:
 
         # 7b. Never deliver meta "I'm not replying" or looped garbage
         if should_suppress_ai_response(final_response):
-            print(
-                f"[Agent] Suppressing no_reply/loop response: {str(final_response)[:120]!r}"
-            )
+            print("[Agent] Suppressing no_reply/loop response")
             return {"response": None, "status": "no_reply"}
 
         # 8. SALVAR MEMÓRIA

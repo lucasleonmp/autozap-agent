@@ -10,6 +10,10 @@ import time
 import logging
 import traceback
 import asyncio
+import hmac
+from contextlib import asynccontextmanager
+from functools import lru_cache
+from uuid import UUID
 
 # Load .env for local dev
 try:
@@ -18,8 +22,8 @@ try:
 except ImportError:
     pass
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi.routing import APIRoute
 from fastapi.responses import Response
 from pydantic import BaseModel
 
@@ -31,16 +35,47 @@ logging.basicConfig(
 )
 logger = logging.getLogger("autozap")
 
-# ─── App ───
-app = FastAPI(title="Autozap Agent", version="1.0.0")
+# HTTP client URLs can contain customer data in query parameters.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if not os.environ.get("AGENT_SECRET"):
+        logger.error("AGENT_SECRET ausente. Rotas protegidas indisponíveis.")
+    yield
+
+
+def _require_agent_secret(request: Request) -> None:
+    agent_secret = os.environ.get("AGENT_SECRET")
+    if not agent_secret:
+        raise HTTPException(status_code=503, detail="service_unavailable")
+
+    headers = request.headers.getlist("authorization")
+    auth = headers[0] if len(headers) == 1 else ""
+    scheme, _, token = auth.partition(" ")
+    if (
+        scheme.lower() != "bearer"
+        or not token
+        or any(char.isspace() for char in token)
+        or not hmac.compare_digest(token.encode(), agent_secret.encode())
+    ):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+class AgentSecretRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def authenticated(request: Request):
+            _require_agent_secret(request)
+            return await handler(request)
+
+        return authenticated
+
+
+app = FastAPI(title="Autozap Agent", version="1.0.0", lifespan=lifespan)
+protected = APIRouter(route_class=AgentSecretRoute)
 
 # ─── Models ───
 class ProcessRequest(BaseModel):
@@ -77,11 +112,36 @@ def _get_agent_class():
     return _agent_class
 
 
+@lru_cache(maxsize=1)
+def get_supabase():
+    from supabase import create_client
+
+    return create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"])
+
+
+def _find_lead(lead_id: str, workspace_id: str) -> dict | None:
+    try:
+        UUID(lead_id)
+        UUID(workspace_id)
+    except ValueError:
+        return None
+
+    result = (
+        get_supabase().table("leads")
+        .select("name")
+        .eq("id", lead_id)
+        .eq("workspace_id", workspace_id)
+        .limit(1)
+        .execute()
+    )
+    return result.data[0] if result.data else None
+
+
 def get_agent(ai_api_key=None, ai_model=None):
     AgentClass = _get_agent_class()
     key = f"{ai_api_key or 'env'}:{ai_model or 'default'}"
     if key not in _agents:
-        _agents[key] = AgentClass(ai_api_key=ai_api_key, ai_model=ai_model)
+        _agents[key] = AgentClass(ai_api_key=ai_api_key, ai_model=ai_model, supabase=get_supabase())
     return _agents[key]
 
 
@@ -92,18 +152,8 @@ async def health():
     return {"status": "ok", "service": "autozap-agent", "version": "1.0.0"}
 
 
-def _require_agent_secret(request: Request) -> None:
-    agent_secret = os.environ.get("AGENT_SECRET", "")
-    if not agent_secret:
-        return
-    auth = request.headers.get("authorization", "")
-    if auth.replace("Bearer ", "") != agent_secret:
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
-
-@app.post("/transcode/voice")
+@protected.post("/transcode/voice")
 async def transcode_voice_route(request: Request):
-    _require_agent_secret(request)
     from agent.voice_transcode import VoiceTranscodeError, transcode_voice
 
     content_type = (request.headers.get("content-type") or "").lower()
@@ -129,33 +179,59 @@ async def transcode_voice_route(request: Request):
     return Response(content=output, media_type="audio/ogg")
 
 
-@app.post("/process", response_model=ProcessResponse)
-async def process_message(req: ProcessRequest, request: Request):
-    _require_agent_secret(request)
-
+@protected.post("/process", response_model=ProcessResponse)
+async def process_message(req: ProcessRequest):
     start = time.time()
     try:
-        agent_instance = get_agent(req.ai_api_key, req.ai_model)
-        result = await agent_instance.process(
-            lead_id=req.lead_id,
-            chat_id=req.chat_id,
-            workspace_id=req.workspace_id,
-            message=req.message,
-            agent_config=req.agent_config,
-            instance_id=req.instance_id,
-            edge_knowledge_context=req.knowledge_context,
-        )
+        lead = await asyncio.to_thread(_find_lead, req.lead_id, req.workspace_id)
+    except Exception as exc:
+        _log_process_error(req, exc)
+        raise HTTPException(status_code=500, detail="internal_error") from None
+    if lead is None:
+        raise HTTPException(status_code=404, detail="lead_not_found")
+
+    try:
+        from langsmith import tracing_context
+
+        # Traces capture prompts and tool data even when the executor is quiet.
+        with tracing_context(enabled=False):
+            agent_instance = get_agent(req.ai_api_key, req.ai_model)
+            result = await agent_instance.process(
+                lead_id=req.lead_id,
+                chat_id=req.chat_id,
+                workspace_id=req.workspace_id,
+                message=req.message,
+                agent_config=req.agent_config,
+                instance_id=req.instance_id,
+                edge_knowledge_context=req.knowledge_context,
+                lead_name=lead.get("name"),
+            )
         ms = (time.time() - start) * 1000
-        logger.info(f"lead={req.lead_id[:8]}... tools={result.get('tools_used',[])} {ms:.0f}ms")
+        logger.info("lead=%r %.0fms", req.lead_id[:8], ms)
         return ProcessResponse(
             response=result.get("response"),
             status=result.get("status", "success"),
             tools_used=result.get("tools_used", []),
             latency_ms=round(ms, 1),
         )
-    except Exception as e:
-        logger.error(f"Error: {e}\n{traceback.format_exc()}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        _log_process_error(req, exc)
+        raise HTTPException(status_code=500, detail="internal_error") from None
+
+
+def _log_process_error(req: ProcessRequest, exc: Exception):
+    # Exception messages from dependencies may contain conversation text.
+    frames = traceback.extract_tb(exc.__traceback__)
+    logger.error(
+        "/process lead=%r workspace=%r %s\n%s",
+        req.lead_id[:8],
+        req.workspace_id[:8],
+        type(exc).__name__,
+        "\n".join(f'  File "{frame.filename}", line {frame.lineno}, in {frame.name}' for frame in frames),
+    )
+
+
+app.include_router(protected)
 
 
 # ─── Startup ───
