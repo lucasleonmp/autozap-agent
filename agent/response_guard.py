@@ -31,9 +31,12 @@ SILENCE_META_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
-SILENCE_VERB = r"n[aã]o\s+respon(?:der|da|de)|ignor(?:e|ar)|skip|(?:do\s+not|never)\s+respond"
+SILENCE_VERB_RE = re.compile(
+    r"\b(?:n[aã]o\s+respon(?:der|da|de)|ignor(?:e|ar)|skip|(?:do\s+not|never)\s+respond)\b",
+    re.IGNORECASE,
+)
 SILENCE_TARGET_RE = re.compile(
-    rf"\b(?:{SILENCE_VERB})\b[^.!?;\n]{{0,40}}?\b(?:{MEDIA_TARGET})\b",
+    rf"[^.!?;\n]{{0,40}}?\b(?:{MEDIA_TARGET})\b",
     re.IGNORECASE,
 )
 SILENCE_LIST_RE = re.compile(
@@ -41,7 +44,7 @@ SILENCE_LIST_RE = re.compile(
     re.IGNORECASE,
 )
 SILENCE_REVERSED_RE = re.compile(
-    rf"(?:^|[.!?;\n])\s*(?:{MEDIA_TARGET})\b\s*[:,–-]\s*(?:{SILENCE_VERB})\b",
+    rf"\b(?:{MEDIA_TARGET})\b(?=[^.!?;\n]*\Z)",
     re.IGNORECASE,
 )
 
@@ -62,12 +65,19 @@ def agent_instructs_silence_for_media(system_prompt: str | None, message_content
     if not system_prompt or not is_media_only_placeholder(message_content):
         return False
 
-    kinds = {
-        match.lastgroup for match in SILENCE_REVERSED_RE.finditer(system_prompt)
-    }
-    for match in SILENCE_TARGET_RE.finditer(system_prompt):
-        kinds.add(match.lastgroup)
-        pos = match.end()
+    kinds = set()
+    for verb in SILENCE_VERB_RE.finditer(system_prompt):
+        target = SILENCE_TARGET_RE.match(system_prompt, verb.end())
+        if target is None:
+            # An explicit target after the verb takes precedence over preceding context.
+            start = max(0, verb.start() - 60)
+            kinds.update(
+                match.lastgroup
+                for match in SILENCE_REVERSED_RE.finditer(system_prompt, start, verb.start())
+            )
+            continue
+        kinds.add(target.lastgroup)
+        pos = target.end()
         while item := SILENCE_LIST_RE.match(system_prompt, pos):
             kinds.add(item.lastgroup)
             pos = item.end()

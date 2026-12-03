@@ -57,6 +57,21 @@ def test_cancel_with_no_match_does_not_use_the_only_appointment():
     assert db.writes == []
 
 
+def test_cancel_refuses_truncated_appointment_list_after_one_query():
+    rows = [appointment("000")]
+    rows.extend(appointment(f"a{i}", title=f"Outro {i}") for i in range(49))
+    rows.append(appointment("zzz"))
+    db = FakeSupabase({"appointments": rows})
+
+    result = app_tools(db)["cancel_reschedule"].invoke({
+        "action": "cancel", "appointment_title": "Consulta — Ana",
+    })
+
+    assert "mais de 50 agendamentos futuros" in result
+    assert len(db.queries) == 1
+    assert db.writes == []
+
+
 def test_cancel_with_single_match_changes_only_the_intended_appointment():
     rows = [appointment(), appointment("two", title="Limpeza"), appointment("other", workspace_id="other")]
     db = FakeSupabase({"appointments": rows})

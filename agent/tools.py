@@ -576,18 +576,13 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
 
         try:
             columns = "id, title, start_time, end_time, status, professional_member_id"
-            upcoming = []
-            page_size = 100
-            query = _upcoming_appointments(columns)
-            while True:
-                start = len(upcoming)
-                rows = query.range(start, start + page_size - 1).execute().data or []
-                upcoming.extend(rows)
-                if len(rows) < page_size:
-                    break
+            limit = 50
+            upcoming = _upcoming_appointments(columns).limit(limit + 1).execute().data or []
 
             if not upcoming:
                 return "O cliente não tem agendamentos futuros para alterar."
+            if len(upcoming) > limit:
+                return "Há mais de 50 agendamentos futuros. Peça ajuda à equipe para localizar o agendamento."
 
             title = appointment_title.strip().casefold()
             matches = [a for a in upcoming if title in a["title"].casefold()]
