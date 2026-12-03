@@ -1,4 +1,7 @@
 import asyncio
+import hashlib
+import json
+import threading
 from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -9,6 +12,8 @@ from langchain_core.tools import StructuredTool
 
 import agent.graph as graph
 import main
+from agent.memory import MemoryManager, drain_compression_tasks
+from fake_supabase import FakeSupabase, Query
 
 
 PAYLOAD = {"lead_id": "lead", "workspace_id": "workspace", "chat_id": "chat", "message": "sim"}
@@ -32,6 +37,129 @@ def api_client():
         base_url="http://test",
         headers=HEADERS,
     )
+
+
+def use_real_agent(process_agent, monkeypatch, db, llm_lite=None):
+    agent = graph.AutozapAgent.__new__(graph.AutozapAgent)
+    agent.supabase = db
+    agent.llm = MagicMock()
+    agent.llm_lite = SimpleNamespace(with_config=lambda _config: llm_lite)
+    agent.rag_engine = SimpleNamespace(search=AsyncMock(return_value=""))
+    agent.memory_manager = MemoryManager(db)
+    process_agent.process = agent.process
+
+    monkeypatch.setattr(graph, "create_tools", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(graph, "create_tool_calling_agent", MagicMock())
+    monkeypatch.setattr(graph, "AgentExecutor", lambda **_kwargs: SimpleNamespace(
+        ainvoke=AsyncMock(return_value={"output": "Resposta salva"}),
+    ))
+
+
+@pytest.mark.asyncio
+async def test_health_can_respond_while_memory_query_is_blocked(process_agent, monkeypatch):
+    db = FakeSupabase()
+    use_real_agent(process_agent, monkeypatch, db)
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    execute = Query.execute
+
+    def slow_execute(query):
+        if query.table == "chat_memory" and not started.is_set():
+            loop.call_soon_threadsafe(started.set)
+            release.wait(3)
+            finished.set()
+        return execute(query)
+
+    monkeypatch.setattr(Query, "execute", slow_execute)
+    async with api_client() as client:
+        pending = asyncio.create_task(client.post("/process", json=PAYLOAD))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            assert (await client.get("/health")).json()["status"] == "ok"
+            assert not finished.is_set()
+        finally:
+            release.set()
+            result = await pending
+        assert result.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_process_persists_and_returns_response_before_compression_finishes(
+    process_agent, monkeypatch, caplog,
+):
+    history = [{"role": "user", "content": f"Mensagem {i}"} for i in range(20)]
+    db = FakeSupabase({"chat_memory": [{
+        "id": "memory", "lead_id": PAYLOAD["lead_id"], "workspace_id": PAYLOAD["workspace_id"],
+        "conversation_history": history, "updated_at": "2026-01-01T00:00:00+00:00",
+    }]})
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def summarize(_messages):
+        started.set()
+        await release.wait()
+        raise RuntimeError("conteúdo privado")
+
+    llm_lite = SimpleNamespace(ainvoke=summarize)
+    use_real_agent(process_agent, monkeypatch, db, llm_lite)
+    try:
+        async with api_client() as client:
+            result = await asyncio.wait_for(client.post("/process", json=PAYLOAD), 1)
+        assert result.status_code == 200
+        assert result.json()["response"] == "Resposta salva"
+        expected = [
+            *history, {"role": "user", "content": PAYLOAD["message"]},
+            {"role": "assistant", "content": "Resposta salva"},
+        ]
+        assert db.tables["chat_memory"][0]["conversation_history"] == expected
+        await asyncio.wait_for(started.wait(), 1)
+    finally:
+        release.set()
+        await drain_compression_tasks()
+
+    assert db.tables["chat_memory"][0]["conversation_history"] == expected
+    assert "Falha ao comprimir memória (RuntimeError)" in caplog.text
+    assert "conteúdo privado" not in caplog.text
+
+
+def test_agent_cache_uses_hashed_keys_and_evicts_least_recently_used(monkeypatch):
+    monkeypatch.setattr(main, "_agents", OrderedDict())
+    monkeypatch.setattr(main, "get_supabase", lambda: None)
+    factory = MagicMock(side_effect=lambda **_kwargs: object())
+    monkeypatch.setattr(main, "_get_agent_class", lambda: factory)
+
+    model = "gemini-2.5-flash"
+    oldest = main.get_agent("old-key", model)
+    second = main.get_agent("second-key", model)
+    for index in range(main.AGENT_CACHE_LIMIT - 2):
+        main.get_agent(f"key-{index}", model)
+    assert main.get_agent("old-key", model) is oldest
+    different_model = "gemini-2.5-flash-lite"
+    assert main.get_agent("old-key", different_model) is not oldest
+    assert len(main._agents) == main.AGENT_CACHE_LIMIT
+    assert main.get_agent("old-key", model) is oldest
+    assert main.get_agent("second-key", model) is not second
+    expected_key = hashlib.sha256(json.dumps(("old-key", model)).encode()).hexdigest()
+    assert main._agents[expected_key] is oldest
+    assert all(len(bytes.fromhex(key)) == 32 for key in main._agents)
+
+
+def test_postgrest_client_uses_short_http_timeouts(monkeypatch):
+    from agent.database import get_supabase
+
+    monkeypatch.setenv("SUPABASE_URL", "https://example.test")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "fake-key")
+    get_supabase.cache_clear()
+    try:
+        client = get_supabase().postgrest
+        assert client.session.timeout.connect == 1.0
+        assert client.session.timeout.read == client.session.timeout.write == 1.5
+        assert client.session.timeout.pool == 1.0
+        assert not getattr(client, "retry_enabled", False)
+    finally:
+        get_supabase.cache_clear()
 
 
 @pytest.mark.asyncio

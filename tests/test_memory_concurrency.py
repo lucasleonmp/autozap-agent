@@ -5,8 +5,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import agent.graph as graph
-from agent.memory import MemoryManager
-from fake_supabase import FakeSupabase
+from agent.memory import MemoryManager, drain_compression_tasks
+from fake_supabase import FakeSupabase, Query
 
 
 WORKSPACE = "workspace"
@@ -27,6 +27,7 @@ def memory_db(history):
         "chat_memory": [{
             "id": "memory", "lead_id": LEAD, "workspace_id": WORKSPACE,
             "conversation_history": history, "last_interaction": START,
+            "updated_at": START, "conversation_summary": None, "lead_profile": {},
         }],
     })
 
@@ -84,7 +85,10 @@ async def test_bad_summarization_still_saves_uncompressed_turn(responses, caplog
     memory = await manager.load(LEAD, WORKSPACE)
     turn = [user("Nova mensagem"), reply("Nova resposta")]
     llm = SimpleNamespace(ainvoke=AsyncMock(side_effect=responses))
-    await manager.save(LEAD, WORKSPACE, turn, memory, llm=llm)
+    assert await manager.save(LEAD, WORKSPACE, turn, memory)
+    manager.schedule_compression(LEAD, WORKSPACE, llm)
+    llm.ainvoke.assert_not_awaited()
+    await drain_compression_tasks()
     stored = db.tables["chat_memory"][0]
     assert stored["conversation_history"] == [*history, *turn]
     assert stored["conversation_summary"] is None
@@ -101,15 +105,89 @@ async def test_write_during_compression_does_not_get_overwritten():
     extra = [user("Outro canal"), reply("Atendimento humano")]
     turn = [user("Nova mensagem"), reply("Nova resposta")]
 
-    async def summarize(_messages, _previous_summary, _llm):
-        db.tables["chat_memory"][0]["conversation_history"] = [*history, *extra]
+    summarizing = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def summarize(messages, _previous_summary, _llm):
+        assert messages == history[:10]
+        summarizing.set()
+        await resume.wait()
         return "Resumo antigo"
 
     manager._compress_history = AsyncMock(side_effect=summarize)
     manager._extract_lead_facts = AsyncMock(return_value={"nome": "Ana"})
-    await manager.save(LEAD, WORKSPACE, turn, memory, llm=MagicMock())
-    assert db.tables["chat_memory"][0]["conversation_history"] == [*history, *extra, *turn]
-    assert db.tables["chat_memory"][0]["conversation_summary"] is None
+    assert await manager.save(LEAD, WORKSPACE, turn, memory)
+    manager.schedule_compression(LEAD, WORKSPACE, MagicMock())
+    try:
+        await asyncio.wait_for(summarizing.wait(), 1)
+
+        async def append_turn():
+            async with MemoryManager.turn_lock(WORKSPACE, LEAD):
+                latest = await manager.load(LEAD, WORKSPACE)
+                await manager.save(LEAD, WORKSPACE, extra, latest)
+
+        await asyncio.wait_for(append_turn(), 1)
+        manager.schedule_compression(LEAD, WORKSPACE, MagicMock())
+    finally:
+        resume.set()
+        await drain_compression_tasks()
+
+    stored = db.tables["chat_memory"][0]
+    assert stored["conversation_history"] == [*history[10:], *turn, *extra]
+    assert stored["conversation_summary"] == "Resumo antigo"
+    assert stored["lead_profile"] == {"nome": "Ana"}
+    manager._compress_history.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_version_filter_preserves_external_write_between_refresh_and_update(monkeypatch):
+    history = [user(f"Mensagem {i}") for i in range(22)]
+    db = memory_db(history)
+    manager = MemoryManager(db)
+    extra = user("Outro canal")
+    execute = Query.execute
+
+    def race(query):
+        if query.changes and "conversation_summary" in query.changes:
+            db.tables["chat_memory"][0].update(
+                conversation_history=[*history, extra], updated_at="2026-01-01T02:00:00+00:00",
+            )
+        return execute(query)
+
+    monkeypatch.setattr(Query, "execute", race)
+    llm = SimpleNamespace(ainvoke=AsyncMock(side_effect=[
+        SimpleNamespace(content="Resumo"), SimpleNamespace(content="{}"),
+    ]))
+    manager.schedule_compression(LEAD, WORKSPACE, llm)
+    await drain_compression_tasks()
+
+    stored = db.tables["chat_memory"][0]
+    assert stored["conversation_history"] == [*history, extra]
+    assert stored["conversation_summary"] is None
+    assert db.writes == []
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_pending_compression_after_grace_period():
+    history = [user(f"Mensagem {i}") for i in range(22)]
+    db = memory_db(history)
+    manager = MemoryManager(db)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def summarize(*_args):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    llm = SimpleNamespace(ainvoke=summarize)
+    manager.schedule_compression(LEAD, WORKSPACE, llm)
+    await asyncio.wait_for(started.wait(), 1)
+    await drain_compression_tasks(grace_seconds=0)
+    assert cancelled.is_set()
+    assert db.writes == []
 
 
 @pytest.mark.asyncio

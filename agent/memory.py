@@ -19,11 +19,26 @@ from weakref import WeakValueDictionary
 from supabase import Client
 from langchain_core.messages import HumanMessage, AIMessage
 
+from .database import run_sync_db
+
 
 logger = logging.getLogger(__name__)
 _turn_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
+_compression_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
 SYNC_PAGE_SIZE = 30
 MAX_SYNC_MESSAGES = 50
+MEMORY_COMPRESSION_THRESHOLD = 20
+MEMORY_COMPRESSION_BATCH = 10
+
+
+async def drain_compression_tasks(grace_seconds: float = 2.0) -> None:
+    if _compression_tasks:
+        _, pending = await asyncio.wait(tuple(_compression_tasks.values()), timeout=grace_seconds)
+        if pending:
+            logger.info("Cancelando %d compactações de memória no encerramento", len(pending))
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 class MemoryManager:
@@ -39,14 +54,14 @@ class MemoryManager:
 
     async def load(self, lead_id: str, workspace_id: str) -> dict:
         """Carrega todas as camadas de memória de um lead."""
-        result = (
+        query = (
             self.supabase.table("chat_memory")
-            .select("id, conversation_history, conversation_summary, context_flags, lead_profile, last_interaction, active_agent_id, ai_paused")
+            .select("id, conversation_history, conversation_summary, context_flags, lead_profile, last_interaction, active_agent_id, ai_paused, updated_at")
             .eq("lead_id", lead_id)
             .eq("workspace_id", workspace_id)
             .maybe_single()
-            .execute()
         )
+        result = await run_sync_db(query.execute)
 
         # NOTE: with supabase-py/postgrest, `.maybe_single().execute()` returns
         # None (not a response with data=None) when there are 0 rows. Guarding
@@ -77,6 +92,7 @@ class MemoryManager:
             "ai_paused": data.get("ai_paused") or data.get("context_flags", {}).get("ai_paused", False),
             "last_interaction": data.get("last_interaction"),
             "active_agent_id": data.get("active_agent_id"),
+            "updated_at": data.get("updated_at"),
         }
 
     async def sync_missed_messages(
@@ -117,7 +133,7 @@ class MemoryManager:
                     query = query.or_(
                         f"created_at.lt.{timestamp},and(created_at.eq.{timestamp},id.lt.{row_id})"
                     )
-                rows = query.execute().data or []
+                rows = (await run_sync_db(query.execute)).data or []
                 for row in rows:
                     content = row.get("content")
                     if isinstance(content, str) and content.strip():
@@ -151,68 +167,100 @@ class MemoryManager:
         new_messages: list[dict],
         current_memory: dict,
         chat_id: str | None = None,
-        llm=None,
-    ):
+    ) -> bool:
         """Acrescenta o turno à memória mais recente, sob a trava do lead."""
         message = new_messages[0]["content"] if new_messages else None
         latest = await self.load(lead_id, workspace_id)
 
-        async def append_to(memory):
-            missed = current_memory.get("synced_messages", [])
-            prior_history = current_memory.get("history") or []
-            if missed:
-                prior_history = prior_history[:-len(missed)]
-            if (
-                memory["last_interaction"] != current_memory.get("last_interaction")
-                or (memory.get("history") or []) != prior_history
-            ):
-                synced = await self.sync_missed_messages(lead_id, workspace_id, memory, message)
-                missed = synced.get("synced_messages", [])
-            return [*(memory.get("history") or []), *missed, *new_messages]
-
-        history = await append_to(latest)
-        summary = latest.get("summary")
-        lead_profile = latest.get("lead_profile") or {}
-
-        if len(history) > 20 and llm:
-            try:
-                compressed = await self._compress_history(history[:10], summary, llm)
-                new_facts = await self._extract_lead_facts(history[:10], lead_profile, llm)
-            except Exception as exc:
-                logger.warning("Falha ao comprimir memória (%s)", type(exc).__name__)
-            else:
-                summary = compressed
-                lead_profile = {**lead_profile, **new_facts}
-                history = history[10:]
-
-            # The model calls can yield while other writers update the same row.
-            refreshed = await self.load(lead_id, workspace_id)
-            if refreshed != latest:
-                latest = refreshed
-                history = await append_to(latest)
-                summary = latest.get("summary")
-                lead_profile = latest.get("lead_profile") or {}
+        missed = current_memory.get("synced_messages", [])
+        prior_history = current_memory.get("history") or []
+        if missed:
+            prior_history = prior_history[:-len(missed)]
+        if (
+            latest["last_interaction"] != current_memory.get("last_interaction")
+            or (latest.get("history") or []) != prior_history
+        ):
+            synced = await self.sync_missed_messages(lead_id, workspace_id, latest, message)
+            missed = synced.get("synced_messages", [])
+        history = [*(latest.get("history") or []), *missed, *new_messages]
 
         update_data = {
             "conversation_history": history,
-            "conversation_summary": summary,
-            "lead_profile": lead_profile,
             "last_interaction": datetime.now(timezone.utc).isoformat(),
         }
 
         if latest["id"]:
-            (
+            query = (
                 self.supabase.table("chat_memory").update(update_data)
                 .eq("id", latest["id"])
                 .eq("workspace_id", workspace_id)
                 .eq("lead_id", lead_id)
-                .execute()
             )
         else:
             update_data["lead_id"] = lead_id
             update_data["workspace_id"] = workspace_id
             update_data["chat_id"] = chat_id or lead_id
-            self.supabase.table("chat_memory").insert(update_data).execute()
+            update_data["conversation_summary"] = None
+            update_data["lead_profile"] = {}
+            query = self.supabase.table("chat_memory").insert(update_data)
+        await run_sync_db(query.execute)
+        return len(history) > MEMORY_COMPRESSION_THRESHOLD
+
+    def schedule_compression(self, lead_id: str, workspace_id: str, llm) -> None:
+        key = (workspace_id, lead_id)
+        if key in _compression_tasks:
+            return
+
+        def finish(task: asyncio.Task[None]) -> None:
+            _compression_tasks.pop(key)
+            if not task.cancelled() and (exc := task.exception()):
+                logger.warning("Falha ao comprimir memória (%s)", type(exc).__name__)
+
+        task = asyncio.create_task(self._compress_latest(lead_id, workspace_id, llm))
+        _compression_tasks[key] = task
+        task.add_done_callback(finish)
+
+    async def _compress_latest(self, lead_id: str, workspace_id: str, llm) -> None:
+        lock = self.turn_lock(workspace_id, lead_id)
+        async with lock:
+            snapshot = await self.load(lead_id, workspace_id)
+        history = snapshot.get("history") or []
+        if len(history) <= MEMORY_COMPRESSION_THRESHOLD:
+            return
+
+        # Let the next turn proceed while Gemini summarizes the snapshot.
+        oldest = history[:MEMORY_COMPRESSION_BATCH]
+        previous_summary = snapshot.get("summary")
+        profile = snapshot.get("lead_profile") or {}
+        summary = await self._compress_history(oldest, previous_summary, llm)
+        facts = await self._extract_lead_facts(oldest, profile, llm)
+
+        async with lock:
+            latest = await self.load(lead_id, workspace_id)
+            history = latest.get("history") or []
+            if (
+                latest["id"] != snapshot["id"]
+                or history[:len(oldest)] != oldest
+                or latest.get("summary") != previous_summary
+                or (latest.get("lead_profile") or {}) != profile
+                or not latest.get("updated_at")
+            ):
+                return
+
+            # The DB trigger changes updated_at on every write, including writes
+            # from the Edge Function that never acquire this worker's lock.
+            query = (
+                self.supabase.table("chat_memory").update({
+                    "conversation_history": history[len(oldest):],
+                    "conversation_summary": summary,
+                    "lead_profile": {**profile, **facts},
+                })
+                .eq("id", latest["id"])
+                .eq("workspace_id", workspace_id)
+                .eq("lead_id", lead_id)
+                .eq("updated_at", latest["updated_at"])
+            )
+            await run_sync_db(query.execute)
 
     async def _compress_history(
         self, messages: list[dict], previous_summary: str | None, llm

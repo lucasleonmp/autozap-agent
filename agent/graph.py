@@ -6,6 +6,7 @@ O cérebro do agente. Orquestra memória, RAG e ferramentas
 em um loop de raciocínio (ReAct pattern).
 """
 
+import asyncio
 import logging
 import os
 import re
@@ -14,8 +15,9 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain.agents import AgentExecutor, create_tool_calling_agent
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from supabase import Client, create_client
+from supabase import Client
 
+from .database import get_supabase, run_sync_db
 from .memory import MemoryManager
 from .rag import RAGEngine
 from .usage import UsageCallback
@@ -31,6 +33,13 @@ WRITE_TOOLS = {
     "transfer_to_human", "create_update_lead", "register_note",
     "create_stay_reservation", "manage_stay_reservation", "request_ride", "cancel_ride",
 }
+
+
+class DeadlineGemini(ChatGoogleGenerativeAI):
+    async def _agenerate(self, *args, **kwargs):
+        # The Google RPC can retry internally. Bound generation plus that backoff.
+        async with asyncio.timeout(self.timeout):
+            return await super()._agenerate(*args, **kwargs)
 
 
 class ToolExecutionTracker(BaseCallbackHandler):
@@ -61,7 +70,7 @@ class AutozapAgent:
         supabase: Client | None = None,
     ):
         if supabase is None:
-            supabase = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"])
+            supabase = get_supabase()
         self.supabase = supabase
 
         # AI keys: request > env var > error
@@ -81,20 +90,26 @@ class AutozapAgent:
         if resolved_key.startswith("sk-"):
             raise ValueError("AI_API_KEY must be a Google credential")
 
-        self.llm = ChatGoogleGenerativeAI(
+        # The Edge caller waits 9 s and retries. Allow one LangChain attempt per
+        # generation; 3.5 s leaves room for a second call and DB work on normal turns.
+        self.llm = DeadlineGemini(
             model=resolved_model,
             google_api_key=resolved_key,
             temperature=0.3,
             max_output_tokens=800,
             convert_system_message_to_human=False,
+            timeout=3.5,
+            max_retries=1,
         )
 
         # LLM leve para tarefas internas (resumos, extração)
-        self.llm_lite = ChatGoogleGenerativeAI(
+        self.llm_lite = DeadlineGemini(
             model="gemini-2.5-flash-lite",
             google_api_key=resolved_key,
             temperature=0.1,
             max_output_tokens=300,
+            timeout=2.5,
+            max_retries=1,
         )
 
         self.memory_manager = MemoryManager(self.supabase)
@@ -147,33 +162,27 @@ class AutozapAgent:
 
         # Deterministic silence: custom instructions say not to reply to this media
         if agent_instructs_silence_for_media(agent_config.get("system_prompt"), message):
-            print("[Agent] Skipping media reply (agent instructed silence)")
+            logger.debug("Resposta a mídia omitida por instrução do agente")
             return {"response": None, "status": "no_reply"}
 
-        # 2. RAG - Buscar no knowledge base
-        knowledge_context = ""
-        try:
-            knowledge_context = await self.rag_engine.search(
-                workspace_id=workspace_id,
-                query=message,
-                agent_id=agent_config.get("id"),
-                llm=llm_lite,
-            )
-        except Exception:
-            print("[Agent] RAG search failed (non-blocking)")
-
-        # Use edge context as fallback if Python RAG returned nothing
-        if not knowledge_context and edge_knowledge_context:
-            print(f"[Agent] 📚 Using Edge Function KB context as fallback ({len(edge_knowledge_context)} chars)")
-            knowledge_context = edge_knowledge_context
-        elif knowledge_context:
-            print(f"[Agent] 📚 Using Python RAG context ({len(knowledge_context)} chars)")
-        else:
-            print("[Agent] ⚠️ No knowledge context available from either source")
+        # The Edge Function already searched the KB and may include external catalog data.
+        knowledge_context = edge_knowledge_context or ""
+        if not knowledge_context:
+            try:
+                knowledge_context = await self.rag_engine.search(
+                    workspace_id=workspace_id,
+                    query=message,
+                    agent_id=agent_config.get("id"),
+                    llm=llm_lite,
+                )
+            except Exception as exc:
+                logger.warning("Falha na busca da base de conhecimento (%s)", type(exc).__name__)
 
         # 3. CONSTRUIR PROMPT DINÂMICO
-        tools = create_tools(
-            self.supabase, workspace_id, lead_id,
+        # Registry construction checks entitlements. AgentExecutor already runs
+        # synchronous @tool bodies in an executor via BaseTool._arun.
+        tools = await run_sync_db(
+            create_tools, self.supabase, workspace_id, lead_id,
             instance_id=instance_id, enabled_tools=agent_config.get("enabled_tools"),
         )
         memory_context = self.memory_manager.format_for_prompt(memory)
@@ -218,8 +227,8 @@ class AutozapAgent:
 
             ai_response = result["output"]
             tools_used = [step[0].tool for step in result.get("intermediate_steps", [])]
-        except Exception:
-            print("[Agent] Error during execution")
+        except Exception as exc:
+            logger.warning("Falha ao executar agente (%s)", type(exc).__name__)
             tools_used = tracker.names
             if tracker.may_have_written:
                 ai_response = "Recebi sua solicitação, mas não consegui verificar o resultado agora."
@@ -233,7 +242,7 @@ class AutozapAgent:
 
         # 7b. Never deliver meta "I'm not replying" or looped garbage
         if should_suppress_ai_response(final_response):
-            print("[Agent] Suppressing no_reply/loop response")
+            logger.debug("Resposta suprimida pela validação de saída")
             return {"response": None, "status": "no_reply", "tools_used": tools_used}
 
         # 8. SALVAR MEMÓRIA
@@ -241,14 +250,14 @@ class AutozapAgent:
             {"role": "user", "content": message},
             {"role": "assistant", "content": final_response},
         ]
+        needs_compression = False
         try:
-            await self.memory_manager.save(
+            needs_compression = await self.memory_manager.save(
                 lead_id=lead_id,
                 workspace_id=workspace_id,
                 chat_id=chat_id or lead_id,
                 new_messages=new_messages,
                 current_memory=memory,
-                llm=llm_lite,
             )
         except Exception as exc:
             if not tracker.may_have_written:
@@ -256,11 +265,14 @@ class AutozapAgent:
             # A memory failure must not invite an HTTP retry of completed writes.
             logger.warning("Falha ao salvar memória após uso de ferramenta (%s)", type(exc).__name__)
 
-        return {
+        response = {
             "response": final_response,
             "status": "success",
             "tools_used": tools_used,
         }
+        if needs_compression:
+            self.memory_manager.schedule_compression(lead_id, workspace_id, llm_lite)
+        return response
 
     async def _fallback_response(
         self, system_prompt: str, chat_history: list, message: str, usage_callback=None
