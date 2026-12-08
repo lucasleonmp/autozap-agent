@@ -40,15 +40,23 @@ def test_request_gets_saved_signatures_in_order():
         HumanMessage("oi"),
         ai_with_calls(["salvar"], [b"sig-1"]),
         ToolMessage("ok", tool_call_id="salvar"),
-        ai_with_calls(["anotar", "buscar"], [b"sig-2"]),
+        ai_with_calls(["anotar", "buscar"], [b"sig-2", b""]),
     ]
     gs.apply_thought_signatures(request, messages)
 
     parts = [p for c in request.contents for p in gs._function_call_parts(c)]
-    assert [bytes(p.thought_signature) for p in parts] == [b"sig-1", b"sig-2", gs.SKIP_SIGNATURE]
+    # Chamada paralela sem assinatura própria fica vazia, como o Gemini mandou.
+    assert [bytes(p.thought_signature) for p in parts] == [b"sig-1", b"sig-2", b""]
 
 
-def test_missing_signatures_use_the_documented_skip_value():
+def test_model_without_signatures_keeps_the_old_request():
+    request = GenerateContentRequest(contents=[Content(role="model", parts=[call_part("salvar")])])
+    gs.apply_thought_signatures(request, [ai_with_calls(["salvar"], [b""])])
+
+    assert bytes(request.contents[0].parts[0].thought_signature) == b""
+
+
+def test_message_without_record_uses_the_documented_skip_value():
     request = GenerateContentRequest(contents=[Content(role="model", parts=[call_part("salvar")])])
     gs.apply_thought_signatures(request, [ai_with_calls(["salvar"])])
 

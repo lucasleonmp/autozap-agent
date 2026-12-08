@@ -122,7 +122,7 @@ class AutozapAgent:
 
         # LLM leve para tarefas internas (resumos, extração)
         self.llm_lite = DeadlineGemini(
-            model="gemini-3.5-flash-lite",
+            model="gemini-2.5-flash-lite",
             google_api_key=resolved_key,
             temperature=0.1,
             max_output_tokens=300,

@@ -9,8 +9,9 @@ responde 400 ("Function call is missing a thought_signature").
 
 O langchain-google-genai 2.x descarta essas assinaturas. Este módulo:
 1. guarda as assinaturas da resposta em `additional_kwargs` da AIMessage;
-2. devolve as assinaturas no pedido seguinte. Quando uma assinatura
-   não existe (histórico antigo, outro modelo), usa o valor que o Google
+2. devolve as assinaturas no pedido seguinte. Se o modelo não mandou
+   assinatura, o pedido fica igual ao de antes. Só quando a mensagem não
+   tem registro nenhum (não veio do gancho) usa o valor que o Google
    documenta para pular a checagem.
 """
 
@@ -62,22 +63,32 @@ def _install_response_hook() -> None:
 
 def apply_thought_signatures(request, messages) -> None:
     """Coloca nas chamadas de ferramenta do pedido as assinaturas guardadas."""
-    saved: list[bytes] = []
+    # None = a resposta não passou pelo gancho (sem registro): pular a checagem.
+    # b"" = o modelo não mandou assinatura para essa chamada: deixar vazio,
+    # como antes (modelos antigos e as chamadas paralelas seguintes do Gemini 3).
+    saved: list[bytes | None] = []
     for message in messages:
         if not isinstance(message, AIMessage) or not message.tool_calls:
             continue
-        stored = message.additional_kwargs.get(SIGNATURES_KEY) or []
+        stored = message.additional_kwargs.get(SIGNATURES_KEY)
         for index in range(len(message.tool_calls)):
-            encoded = stored[index] if index < len(stored) else ""
-            saved.append(base64.b64decode(encoded) if encoded else b"")
+            if stored is None:
+                saved.append(None)
+            else:
+                encoded = stored[index] if index < len(stored) else ""
+                saved.append(base64.b64decode(encoded) if encoded else b"")
 
     position = 0
     for content in request.contents:
         for part in _function_call_parts(content):
-            signature = saved[position] if position < len(saved) else b""
+            signature = saved[position] if position < len(saved) else None
             position += 1
-            if not part.thought_signature:
-                part.thought_signature = signature or SKIP_SIGNATURE
+            if part.thought_signature:
+                continue
+            if signature is None:
+                part.thought_signature = SKIP_SIGNATURE
+            elif signature:
+                part.thought_signature = signature
 
 
 _install_response_hook()
