@@ -18,6 +18,7 @@ from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from supabase import Client
 
 from .database import get_supabase, run_sync_db
+from .gemini_signatures import apply_thought_signatures
 from .memory import MemoryManager
 from .rag import RAGEngine
 from .usage import UsageCallback
@@ -44,6 +45,11 @@ class ModelDeadlineExceeded(RuntimeError):
 
 
 class DeadlineGemini(ChatGoogleGenerativeAI):
+    def _prepare_request(self, messages, *args, **kwargs):
+        request = super()._prepare_request(messages, *args, **kwargs)
+        apply_thought_signatures(request, messages)
+        return request
+
     async def _agenerate(self, *args, **kwargs):
         # The Google RPC can retry internally. Bound generation plus that backoff.
         try:
@@ -116,7 +122,7 @@ class AutozapAgent:
 
         # LLM leve para tarefas internas (resumos, extração)
         self.llm_lite = DeadlineGemini(
-            model="gemini-2.5-flash-lite",
+            model="gemini-3.5-flash-lite",
             google_api_key=resolved_key,
             temperature=0.1,
             max_output_tokens=300,

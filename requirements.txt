@@ -6,7 +6,8 @@ python-dotenv>=1.0.0
 
 # LangChain (pin to 0.3.x for AgentExecutor compatibility)
 langchain>=0.3.7,<1.0.0
-langchain-google-genai>=2.0.4,<3.0.0
+langchain-google-genai==2.1.12
+google-ai-generativelanguage>=0.12.1,<1  # thought_signature (Gemini 3)
 langchain-community>=0.3.7,<1.0.0
 
 # LangSmith (Tracing & Monitoring)
