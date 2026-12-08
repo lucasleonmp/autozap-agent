@@ -10,6 +10,7 @@ da conversa, sem precisar de keyword matching.
 
 import logging
 import re
+import unicodedata
 from datetime import date as CalendarDate
 from datetime import datetime, timezone, timedelta
 from langchain_core.tools import tool
@@ -35,6 +36,111 @@ def _clean_clock(value: str) -> str:
     if len(clock) == 4 and ":" not in clock:
         return f"{clock[:2]}:{clock[2:]}"
     return clock[:5] if ":" in clock else clock
+
+
+TEMPERATURE_TAGS = {
+    "quente": ("Quente", "#ef4444"),
+    "morno": ("Morno", "#f59e0b"),
+    "frio": ("Frio", "#3b82f6"),
+}
+_TEMPERATURE_ALIASES = {"hot": "quente", "warm": "morno", "cold": "frio"}
+
+
+def _fold(value: str) -> str:
+    folded = unicodedata.normalize("NFKD", (value or "").strip().casefold())
+    return "".join(ch for ch in folded if not unicodedata.combining(ch))
+
+
+def _normalize_temperature(value: str) -> str | None:
+    key = _fold(value)
+    key = _TEMPERATURE_ALIASES.get(key, key)
+    return key if key in TEMPERATURE_TAGS else None
+
+
+def _temperature_tag_ids(supabase: Client, workspace_id: str) -> dict[str, str]:
+    """Etiquetas de temperatura já existentes no workspace, sem diferenciar maiúsculas."""
+    rows = (
+        supabase.table("lead_tags")
+        .select("id, name")
+        .eq("workspace_id", workspace_id)
+        .execute()
+    ).data or []
+    found: dict[str, str] = {}
+    for row in rows:
+        key = _fold(row.get("name") or "")
+        if key in TEMPERATURE_TAGS and key not in found:
+            found[key] = row["id"]
+    return found
+
+
+def apply_temperature_tag(supabase: Client, workspace_id: str, lead_id: str, temperature: str) -> str:
+    """Marca o lead com Quente, Morno ou Frio e tira as outras duas.
+
+    Cria a etiqueta no workspace se ainda não existir. As demais etiquetas
+    do lead ficam como estão.
+    """
+    key = _normalize_temperature(temperature)
+    if not key:
+        raise ValueError("temperatura inválida")
+
+    tag_ids = _temperature_tag_ids(supabase, workspace_id)
+    if key not in tag_ids:
+        name, color = TEMPERATURE_TAGS[key]
+        try:
+            created = supabase.table("lead_tags").insert({
+                "workspace_id": workspace_id,
+                "name": name,
+                "color": color,
+            }).execute()
+            tag_ids[key] = created.data[0]["id"]
+        except Exception:
+            # Outra mensagem pode ter criado a etiqueta ao mesmo tempo.
+            tag_ids = _temperature_tag_ids(supabase, workspace_id)
+            if key not in tag_ids:
+                raise
+
+    other_ids = [tag_id for other, tag_id in tag_ids.items() if other != key]
+    if other_ids:
+        (
+            supabase.table("lead_tag_assignments")
+            .delete()
+            .eq("workspace_id", workspace_id)
+            .eq("lead_id", lead_id)
+            .in_("tag_id", other_ids)
+            .execute()
+        )
+
+    existing = (
+        supabase.table("lead_tag_assignments")
+        .select("id")
+        .eq("workspace_id", workspace_id)
+        .eq("lead_id", lead_id)
+        .eq("tag_id", tag_ids[key])
+        .limit(1)
+        .execute()
+    ).data
+    if not existing:
+        try:
+            supabase.table("lead_tag_assignments").insert({
+                "workspace_id": workspace_id,
+                "lead_id": lead_id,
+                "tag_id": tag_ids[key],
+            }).execute()
+        except Exception:
+            # Já marcada por uma chamada simultânea: o resultado é o mesmo.
+            again = (
+                supabase.table("lead_tag_assignments")
+                .select("id")
+                .eq("workspace_id", workspace_id)
+                .eq("lead_id", lead_id)
+                .eq("tag_id", tag_ids[key])
+                .limit(1)
+                .execute()
+            ).data
+            if not again:
+                raise
+
+    return TEMPERATURE_TAGS[key][0]
 
 
 def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id: str | None = None, enabled_tools: list[str] | None = None):
@@ -98,7 +204,7 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
             return "Erro ao buscar info do lead"
 
     @tool
-    def create_update_lead(name: str = "", email: str = "", status: str = "", notes: str = "", company: str = "") -> str:
+    def create_update_lead(name: str = "", email: str = "", status: str = "", notes: str = "", company: str = "", temperature: str = "") -> str:
         """Captura e atualiza dados do cliente automaticamente.
         Use quando descobrir o nome, email, empresa ou qualquer informação relevante do cliente durante a conversa.
         NÃO precisa esperar o cliente pedir — capture proativamente.
@@ -109,6 +215,10 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
             status: Status do lead (new, contacted, qualified, proposal, negotiation, won, lost)
             notes: Observações adicionais sobre o cliente
             company: Nome da empresa do cliente
+            temperature: Temperatura do cliente: quente, morno ou frio. Preencha SEMPRE que classificar
+                ou reclassificar a temperatura (por exemplo, quando as suas instruções pedem para qualificar
+                o lead). Vira a etiqueta da ficha e substitui a temperatura anterior. Escreva o motivo em notes.
+                Deixe vazio se você não classificou.
         """
         try:
             update_data = {}
@@ -130,19 +240,38 @@ def create_tools(supabase: Client, workspace_id: str, lead_id: str, instance_id:
                     meta["company"] = company
                 update_data["metadata"] = meta
 
-            if not update_data:
+            if not update_data and not temperature:
                 return "Nenhum dado para atualizar."
 
-            update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
-            supabase.table("leads").update(update_data).eq("id", lead_id).eq("workspace_id", workspace_id).execute()
+            updated_fields = []
+            if update_data:
+                update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
+                supabase.table("leads").update(update_data).eq("id", lead_id).eq("workspace_id", workspace_id).execute()
 
-            updated_fields = [k for k in update_data if k not in ("updated_at", "metadata")]
-            if notes:
-                updated_fields.append("observações")
-            if company:
-                updated_fields.append("empresa")
+                updated_fields = [k for k in update_data if k not in ("updated_at", "metadata")]
+                if notes:
+                    updated_fields.append("observações")
+                if company:
+                    updated_fields.append("empresa")
 
-            return f"✅ Lead atualizado: {', '.join(updated_fields)}"
+            temperature_result = ""
+            if temperature:
+                if not _normalize_temperature(temperature):
+                    temperature_result = "Temperatura não marcada: use quente, morno ou frio."
+                else:
+                    try:
+                        label = apply_temperature_tag(supabase, workspace_id, lead_id, temperature)
+                        updated_fields.append(f"etiqueta {label}")
+                    except Exception as exc:
+                        logger.warning("create_update_lead: falha ao marcar temperatura (%s)", type(exc).__name__)
+                        temperature_result = "Não foi possível marcar a etiqueta de temperatura."
+
+            parts = []
+            if updated_fields:
+                parts.append(f"✅ Lead atualizado: {', '.join(updated_fields)}")
+            if temperature_result:
+                parts.append(temperature_result)
+            return " ".join(parts)
         except Exception as exc:
             logger.warning("create_update_lead: falha de operação (%s)", type(exc).__name__)
             return "Erro ao atualizar lead"

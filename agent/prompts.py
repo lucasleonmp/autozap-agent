@@ -245,6 +245,7 @@ def _get_tool_descriptions(enabled_tools: list[str]) -> str:
         "check_availability": "- check_availability: Verificar disponibilidade de horários (informe o profissional quando houver mais de um)",
         "schedule_appointment": "- schedule_appointment: Criar novo agendamento (com o profissional escolhido pelo cliente)",
         "get_lead_info": "- get_lead_info: Buscar dados cadastrais do cliente",
+        "create_update_lead": "- create_update_lead: Salvar dados do cliente. Se você classificar o cliente como quente, morno ou frio, passe em temperature (vira a etiqueta da ficha) e o motivo em notes",
         "send_quote": "- send_quote: Criar um NOVO orçamento (apenas para primeiro orçamento, nunca para reduzir preço)",
         "request_price_change": "- request_price_change: Solicitar revisão de preço de orçamento EXISTENTE quando o cliente achar caro, pedir desconto ou não ter dinheiro. NÃO crie novo orçamento para isso — use ESTA ferramenta",
         "check_stay_availability": "- check_stay_availability: Consultar unidades de hospedagem livres no período (SEMPRE antes de cotar ou reservar)",
