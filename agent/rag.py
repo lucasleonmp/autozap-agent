@@ -17,6 +17,7 @@ import httpx
 from supabase import Client
 
 from .database import run_sync_db
+from .llm_text import message_text
 from .usage import record_usage
 
 
@@ -217,7 +218,7 @@ Trechos:
 Retorne APENAS o JSON array de índices, ex: [3, 1, 5, 2, 4]. Nada mais."""
 
         response = await llm.ainvoke([HumanMessage(content=prompt)])
-        content = response.content.strip()
+        content = message_text(response.content).strip()
 
         # Parse the JSON array of indices
         content = content.replace("```json", "").replace("```", "").strip()

@@ -19,6 +19,7 @@ from supabase import Client
 
 from .database import get_supabase, run_sync_db
 from .gemini_signatures import apply_thought_signatures
+from .llm_text import message_text
 from .memory import MemoryManager
 from .rag import RAGEngine
 from .usage import UsageCallback
@@ -248,7 +249,7 @@ class AutozapAgent:
                     "chat_history": chat_history,
                 }, config={"callbacks": [usage_callback, tracker]})
 
-            ai_response = result["output"]
+            ai_response = message_text(result["output"])
             tools_used = [step[0].tool for step in result.get("intermediate_steps", [])]
         except Exception as exc:
             logger.warning("Falha ao executar agente (%s)", type(exc).__name__)
@@ -307,7 +308,7 @@ class AutozapAgent:
         messages.append(HumanMessage(content=message))
 
         response = await self.llm.ainvoke(messages, config={"callbacks": [usage_callback]} if usage_callback else None)
-        return response.content
+        return message_text(response.content)
 
     @staticmethod
     def _convert_to_whatsapp(text: str) -> str:

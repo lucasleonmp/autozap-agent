@@ -20,6 +20,7 @@ from supabase import Client
 from langchain_core.messages import HumanMessage, AIMessage
 
 from .database import run_sync_db
+from .llm_text import message_text
 
 
 logger = logging.getLogger(__name__)
@@ -283,9 +284,10 @@ Instruções:
 - Retorne APENAS o texto do resumo."""
 
         response = await llm.ainvoke([HumanMessage(content=prompt)])
-        if not isinstance(response.content, str) or not response.content.strip():
+        summary = message_text(response.content)
+        if not summary.strip():
             raise ValueError("Conversation summary must be non-empty text")
-        return response.content
+        return summary
 
     async def _extract_lead_facts(
         self, messages: list[dict], existing_profile: dict, llm
@@ -318,7 +320,7 @@ Se não houver fatos novos, retorne {{}}
 Retorne APENAS o JSON, sem explicações."""
 
         response = await llm.ainvoke([HumanMessage(content=prompt)])
-        content = response.content.strip()
+        content = message_text(response.content).strip()
         # Limpa possíveis markdown code blocks.
         facts = json.loads(content.replace("```json", "").replace("```", "").strip())
         if not isinstance(facts, dict):
