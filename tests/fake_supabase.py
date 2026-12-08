@@ -46,6 +46,7 @@ class Query:
         self.one = False
         self.changes = None
         self.new_row = None
+        self.deleting = False
 
     def select(self, _columns):
         return self
@@ -56,6 +57,10 @@ class Query:
 
     def insert(self, row):
         self.new_row = row
+        return self
+
+    def delete(self):
+        self.deleting = True
         return self
 
     def eq(self, column, value):
@@ -140,6 +145,12 @@ class Query:
         for column, desc in reversed(self.sort_columns):
             rows.sort(key=lambda row: row[column], reverse=desc)
         rows = rows[self.offset:self.max_rows]
+        if self.deleting:
+            table_rows = self.db.tables.get(self.table, [])
+            self.db.tables[self.table] = [row for row in table_rows if row not in rows]
+            for row in rows:
+                self.db.writes.append((self.table, {"deleted": row["id"]}))
+            return SimpleNamespace(data=deepcopy(rows))
         if self.changes is not None:
             for row in rows:
                 row.update(deepcopy(self.changes))
