@@ -10,6 +10,7 @@ log = logging.getLogger(__name__)
 PRICES = {
     "gemini-2.5-flash": (0.15, 0.60),
     "gemini-2.5-flash-lite": (0.075, 0.30),
+    "gemini-3.5-flash-lite": (0.30, 2.50),
     "gemini-2.0-flash": (0.10, 0.40),
     "gemini-1.5-flash": (0.075, 0.30),
     "text-embedding-3-large": (0.13, 0.0),
